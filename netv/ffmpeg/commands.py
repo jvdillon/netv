@@ -14,7 +14,7 @@ import tempfile
 from netv import cache
 from netv.cache import HwAccel, ServerSettings
 from netv.ffmpeg import probe
-from netv.ffmpeg.letterbox import CropBox, detection_args
+from netv.ffmpeg.letterbox import CropBox, detection_args, detection_file
 from netv.ffmpeg.probe import MediaInfo, SubtitleStream
 
 
@@ -223,9 +223,45 @@ def encoder_crop(
         crop: The detected picture area, or None when there are no bars, no frame
             size to place them in, or the video is copied rather than re-encoded.
     """
-    if _can_copy_video(media_info, max_resolution, allow_upscale=allow_upscale):
+    if (
+        media_info is None
+        or media_info.crop is None
+        or media_info.crop.is_full
+        or not media_info.width
+        or not media_info.height
+        or _can_copy_video(media_info, max_resolution, allow_upscale=allow_upscale)
+    ):
         return None
-    return _cuttable_crop(media_info)
+    return media_info.crop
+
+
+def copy_detection_args(
+    hw: HwAccel,
+    source: MediaInfo | None,
+    path: str,
+) -> tuple[list[str], list[str]]:
+    """Detect black bars in a stream-copied live channel, where NVDEC can decode it.
+
+    A copy never decodes, so detection adds a decoder: 4% of a core for 1080p on NVDEC,
+    against 36% in software, which would undo the copy's point.
+
+    Args:
+        hw: Encoder and decode-fallback selection.
+        source: Probed source facts, or None when unknown.
+        path: Detection file to write.
+
+    Returns:
+        inputs: Options placed before the input.
+        outputs: Output options placed before the copy's output; both empty when no
+            hardware decoder fits.
+    """
+    enc_type, _ = _parse_hw(hw)
+    if enc_type != "nvenc" or source is None or source.video_codec not in _get_gpu_nvdec_codecs():
+        return [], []
+    return (
+        ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+        detection_args(path, "cuda", is_10bit=source.is_10bit, cumulative=False),
+    )
 
 
 def build_hls_ffmpeg_cmd(
@@ -246,6 +282,9 @@ def build_hls_ffmpeg_cmd(
     input_args: Sequence[str],
     sr_segment_duration: float = 2.0,
     vod_read_burst_sec: int = 120,
+    crop: CropBox | None = None,
+    playlist: str = "stream.m3u8",
+    detect_bars: bool = True,
 ) -> list[str]:
     """Build ffmpeg command for HLS transcoding.
 
@@ -270,23 +309,28 @@ def build_hls_ffmpeg_cmd(
         sr_segment_duration: HLS segment length when AI Upscale applies.
         vod_read_burst_sec: Seconds of a network VOD input read at full speed
             before reading holds to real time.
+        crop: Picture area to cut from ``media_info``'s frames (``encoder_crop``);
+            every segment of a session must share it, so it is never copied around.
+        playlist: Output playlist name; its detections sit beside it.
+        detect_bars: Whether a re-encode samples its frames for black bars.
 
     Returns:
         cmd: FFmpeg arguments.
+
+    Raises:
+        ValueError: ``crop`` without ``media_info``'s frame size.
     """
     # Every decision below reads this one record, so no caller can pass some probed
     # facts and drop others. Only stream copy needs media_info: a ``source`` is re-encoded.
     probed = media_info or source
-    copy_video = _can_copy_video(media_info, max_resolution, allow_upscale=allow_upscale)
-    copy_audio = _can_copy_audio(probed, passthrough=audio_passthrough)
-    # Only a probed file's bars are cut: a live sample shows one moment of a channel.
-    # A copied stream ignores it (encoder_crop).
-    crop = _cuttable_crop(media_info)
-    crop_pixels = (
-        crop.pixels(media_info.width, media_info.height)
-        if crop is not None and media_info is not None
-        else None
+    copy_video = crop is None and _can_copy_video(
+        media_info,
+        max_resolution,
+        allow_upscale=allow_upscale,
     )
+    copy_audio = _can_copy_audio(probed, passthrough=audio_passthrough)
+    if crop is not None and (media_info is None or not media_info.width or not media_info.height):
+        raise ValueError("Cropping needs the source's frame size.")
 
     # Full hardware pipeline if GPU supports the codec
     # Parse hw to get encoder type.
@@ -320,6 +364,11 @@ def build_hls_ffmpeg_cmd(
         if probed and probed.height > 0
         else fallback
     )
+    crop_pixels = (
+        None
+        if crop is None or media_info is None
+        else crop.pixels(media_info.width, media_info.height, interlaced=deinterlace)
+    )
 
     # Build component arg lists.
     video_pre, video_post = _build_video_args(
@@ -330,8 +379,10 @@ def build_hls_ffmpeg_cmd(
         max_resolution=max_resolution,
         quality=quality,
         is_hdr=probed.is_hdr if probed else False,
-        source_height=(
-            crop_pixels[1] if crop_pixels is not None else (probed.height if probed else 0)
+        picture=(
+            crop_pixels[:2]
+            if crop_pixels is not None
+            else ((probed.width, probed.height) if probed else (0, 0))
         ),
         allow_upscale=allow_upscale,
         crop=crop_pixels,
@@ -424,13 +475,18 @@ def build_hls_ffmpeg_cmd(
         cmd.append(f"{output_dir}/sub{i}_%06d.vtt")
 
     # A copied stream is never decoded, so it has no frames to look for bars in.
-    if not copy_video:
+    if detect_bars and not copy_video:
         hw_frames = next(
             (value for flag, value in pairwise(video_pre) if flag == "-hwaccel_output_format"),
             "",
         )
         cmd.extend(
-            detection_args(output_dir, hw_frames, is_10bit=bool(probed and probed.is_10bit)),
+            detection_args(
+                f"{output_dir}/{detection_file(playlist)}",
+                hw_frames,
+                is_10bit=bool(probed and probed.is_10bit),
+                cumulative=is_vod,
+            ),
         )
 
     # Stream mapping + video + audio.
@@ -470,7 +526,7 @@ def build_hls_ffmpeg_cmd(
         # keyframe) let live playback begin without waiting out two full ones.
         cmd.extend(["-hls_init_time", "1", "-hls_flags", "delete_segments"])
 
-    cmd.append(f"{output_dir}/stream.m3u8")
+    cmd.append(f"{output_dir}/{playlist}")
     if sr_applied and not is_vod:
         limit_live_video_bitrate(cmd, max_resolution)
     return cmd
@@ -536,19 +592,21 @@ def _find_sr_engine(
 # SR is controlled by sr_model setting - if a model is selected, SR is applied when
 # source height < target height.
 def _build_sr_filter(
-    source_height: int,
+    picture: tuple[int, int],
     target_height: int,
     *,
     model_name: str = "2x-nomosuni-compact",
-    aspect: float = 0.0,
 ) -> str:
-    """Build AI Upscale filter string if needed; aspect > 0 crops away the engine's padding."""
+    """Build the AI Upscale filter for ``picture`` (width, height; width 0 if unknown)."""
     if _sr_engine_dir is None:
         return ""
 
     if not _load_settings().get("sr_model", ""):
         return ""  # SR disabled (Off selected)
 
+    width, height = picture
+    # The height the picture has in a 16:9 frame: a film's 1920x800 fills a 1080p frame.
+    source_height = max(height, round(width * 9 / 16))
     engine_info = _find_sr_engine(source_height, model_name=model_name)
     if not engine_info:
         log.warning("SR: no engine found for model=%s, source=%dp", model_name, source_height)
@@ -574,6 +632,20 @@ def _build_sr_filter(
         target_height or (source_height * scale),
     )
 
+    dnn = f"format=rgb24,hwupload,dnn_processing=dnn_backend=tensorrt:model={engine_path}"
+    content = _engine_content(picture, engine_width, engine_height)
+    if content is not None:
+        # The engine's fixed 16:9 input pads any other shape; cut the padding back off,
+        # or the player would show bars detection never saw. scale_cuda sizes from the
+        # padded frame, so every size here is explicit.
+        content_w, content_h = content
+        x, y = (engine_width - content_w) // 4 * 2, (engine_height - content_h) // 4 * 2
+        out_w, out_h = _fitted(content_w * scale, content_h * scale, target_height or None)
+        return (
+            f"scale={content_w}:{content_h},pad={engine_width}:{engine_height}:{x}:{y},{dnn},"
+            f"crop={content_w * scale}:{content_h * scale}:{x * scale}:{y * scale},"
+            f"scale_cuda=w={out_w}:h={out_h}"
+        )
     # Build SR filter chain:
     # 1. Scale to engine's expected input size (preserving aspect with padding if needed)
     # 2. Convert to RGB (model expects 3-channel RGB input)
@@ -582,23 +654,8 @@ def _build_sr_filter(
     # 5. Scale down on GPU to target resolution.
     sr_filter = (
         f"scale={engine_width}:{engine_height}:force_original_aspect_ratio=decrease,"
-        f"pad={engine_width}:{engine_height}:(ow-iw)/2:(oh-ih)/2,"
-        f"format=rgb24,"
-        f"hwupload,"
-        f"dnn_processing=dnn_backend=tensorrt:model={engine_path}"
+        f"pad={engine_width}:{engine_height}:(ow-iw)/2:(oh-ih)/2,{dnn}"
     )
-    if aspect:
-        # The engine's 16:9 input pads a cropped picture back out; cut that padding on
-        # the GPU. scale_cuda sizes from the padded frame, so its size is explicit.
-        content_w = min(engine_width, round(engine_height * aspect))
-        content_h = min(engine_height, round(engine_width / aspect))
-        out_h = target_height or content_h * scale
-        x = (engine_width - content_w) // 2 * scale
-        y = (engine_height - content_h) // 2 * scale
-        return (
-            f"{sr_filter},crop={content_w * scale}:{content_h * scale}:{x}:{y},"
-            f"scale_cuda=w={round(out_h * aspect / 2) * 2}:h={out_h}"
-        )
     if target_height:
         # After dnn_processing, data is on GPU - use scale_cuda with explicit params.
         sr_filter += f",scale_cuda=w=-2:h={target_height}"
@@ -668,6 +725,7 @@ def _has_libplacebo_filter() -> bool:
 
 
 # Returns (pre_input_args, post_input_args).
+# ``picture`` is the (width, height) reaching the encoder: the crop, else the frame.
 def _build_video_args(
     *,
     copy_video: bool,
@@ -677,7 +735,7 @@ def _build_video_args(
     max_resolution: str,
     quality: str,
     is_hdr: bool = False,
-    source_height: int = 0,
+    picture: tuple[int, int] = (0, 0),
     allow_upscale: bool = True,
     sr_filter_threads: int = 4,
     crop: tuple[int, int, int, int] | None = None,
@@ -693,9 +751,7 @@ def _build_video_args(
 
     # AI Upscale runs on NVENC only; it needs CPU frames, so it turns off the hw pipeline.
     sr_filter = (
-        _build_sr_filter(source_height, max_h or 0, aspect=crop[0] / crop[1] if crop else 0.0)
-        if allow_upscale and enc_type == "nvenc"
-        else ""
+        _build_sr_filter(picture, max_h or 0) if allow_upscale and enc_type == "nvenc" else ""
     )
     use_hw_pipeline = use_hw_pipeline and not sr_filter
     # Crops are measured on CPU and CUDA frames only; VAAPI and QSV frames decode in
@@ -718,8 +774,12 @@ def _build_video_args(
                 "VAAPI fallback unavailable (no Intel/AMD GPU), using software decode",  # pragma: no mutate[diagnostic-text]
             )
 
-    # Height expr for scale filter (scale down only, -2 keeps width divisible by 2)
-    h = "" if max_h is None else f"min(ih\\,{max_h})"
+    # Scale down only; -2 keeps the width even. A crop fits its picture in the cap's 16:9
+    # frame instead, at an explicit size: scale_cuda would size from the uncropped frame.
+    if crop is None:
+        w, h = ("", "") if max_h is None else ("-2", f"min(ih\\,{max_h})")
+    else:
+        w, h = (str(side) for side in _fitted(crop[0], crop[1], max_h))
     # Lower QP/CRF means higher quality.
     qp = {"high": 20, "low": 35}.get(quality, 28)
     pre: list[str]
@@ -735,14 +795,10 @@ def _build_video_args(
                 "-extra_hw_frames",
                 "3",
             ]
-            scale = f"scale_cuda=-2:{h}:format=nv12" if h else "scale_cuda=format=nv12"
+            scale = f"scale_cuda={w}:{h}:format=nv12" if h else "scale_cuda=format=nv12"
             if crop is not None:
-                # A crop on CUDA frames only marks them; scale_cuda cuts it, but sizes
-                # from the uncropped frame, so -2 would squash the picture.
-                crop_w, crop_h, x, y = crop
-                out_h = crop_h if max_h is None else min(crop_h, max_h)
-                out_w = round(crop_w * out_h / crop_h / 2) * 2
-                scale = f"crop={crop_w}:{crop_h}:{x}:{y},scale_cuda={out_w}:{out_h}:format=nv12"
+                # A crop on CUDA frames only marks them; the scale_cuda after it cuts.
+                scale = "crop={}:{}:{}:{},".format(*crop) + scale
             deint = (
                 "yadif_cuda=0:-1:1," if deinterlace else ""
             )  # One frame per frame; frames marked progressive pass.
@@ -765,14 +821,14 @@ def _build_video_args(
                 "-hwaccel_device",
                 vaapi_device,
             ]
-            scale = f"scale_vaapi=w=-2:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
+            scale = f"scale_vaapi=w={w}:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
             tonemap = "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709," if is_hdr else ""
             deint = "deinterlace_vaapi=auto=1," if deinterlace else ""
             vf = f"{deint}{tonemap}{scale},hwdownload,format=nv12,hwupload_cuda"
         else:
             # Software decode, upload to GPU for scaling/encoding.
             pre = []
-            scale = f"scale_cuda=-2:{h}:format=nv12" if h else "scale_cuda=format=nv12"
+            scale = f"scale_cuda={w}:{h}:format=nv12" if h else "scale_cuda=format=nv12"
             # HDR tone mapping: prefer libplacebo (Vulkan GPU), fall back to CPU zscale+tonemap
             # Deinterlace before tonemap (CPU yadif) for consistency with hw decode path.
             if sr_filter:
@@ -831,7 +887,7 @@ def _build_video_args(
                 "-hwaccel_device",
                 vaapi_device,
             ]
-            scale = f"scale_vaapi=w=-2:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
+            scale = f"scale_vaapi=w={w}:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
             tonemap = "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709," if is_hdr else ""
             deint = "deinterlace_vaapi=auto=1," if deinterlace else ""
             vf = f"{deint}{tonemap}{scale},hwdownload,format=nv12"
@@ -843,7 +899,7 @@ def _build_video_args(
             else:
                 tonemap = ""
             deint = "yadif=0:-1:1," if deinterlace else ""
-            scale = f"scale=-2:{h}," if h else ""
+            scale = f"scale={w}:{h}," if h else ""
             vf = f"{deint}{tonemap}{scale}format=nv12"
         encoder = "h264_amf"
         enc_opts = [
@@ -869,7 +925,7 @@ def _build_video_args(
                 "-extra_hw_frames",
                 "3",
             ]
-            scale = f"scale_vaapi=w=-2:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
+            scale = f"scale_vaapi=w={w}:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
             # HDR tone mapping on VAAPI.
             tonemap = "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709," if is_hdr else ""
             vf = (
@@ -878,7 +934,7 @@ def _build_video_args(
         else:
             # Software decode, upload to GPU for scaling/encoding.
             pre = ["-vaapi_device", vaapi_device]
-            scale = f"scale_vaapi=w=-2:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
+            scale = f"scale_vaapi=w={w}:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
             tonemap = "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709," if is_hdr else ""
             deint = "deinterlace_vaapi=auto=1," if deinterlace else ""
             vf = f"format=nv12,hwupload,{deint}{tonemap}{scale}"
@@ -893,7 +949,7 @@ def _build_video_args(
     elif enc_type == "qsv":
         if use_hw_pipeline:
             pre = ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-            scale = f"scale_qsv=w=-2:h={h}:format=nv12" if h else "scale_qsv=format=nv12"
+            scale = f"scale_qsv=w={w}:h={h}:format=nv12" if h else "scale_qsv=format=nv12"
             # Combine deinterlace and tonemap into single vpp_qsv call when possible.
             if deinterlace and is_hdr:
                 vf = f"vpp_qsv=deinterlace=2:tonemap=1:format=nv12,{scale}"
@@ -906,7 +962,7 @@ def _build_video_args(
         else:
             # Software decode, upload to GPU for scaling/encoding.
             pre = ["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"]
-            scale = f"scale_qsv=w=-2:h={h}:format=nv12" if h else "scale_qsv=format=nv12"
+            scale = f"scale_qsv=w={w}:h={h}:format=nv12" if h else "scale_qsv=format=nv12"
             # Combine deinterlace and tonemap into single vpp_qsv call when possible.
             if deinterlace and is_hdr:
                 vf = f"format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2:tonemap=1:format=nv12,{scale}"
@@ -941,7 +997,7 @@ def _build_video_args(
             "yadif=0:-1:1," if deinterlace else ""
         )  # One frame per frame; frames marked progressive pass.
         if h:
-            vf = f"{deint}{tonemap}scale=-2:{h},format=yuv420p"
+            vf = f"{deint}{tonemap}scale={w}:{h},format=yuv420p"
         else:
             vf = f"{deint}{tonemap}format=yuv420p"
         crf = {"high": 20, "low": 32}.get(quality, 26)
@@ -1052,14 +1108,29 @@ def _max_resolution_height(max_resolution: str) -> int | None:
     )
 
 
-def _cuttable_crop(media_info: MediaInfo | None) -> CropBox | None:
-    """The detected picture area, when there are bars and a frame size to place them in."""
-    if (
-        media_info is None
-        or media_info.crop is None
-        or media_info.crop.is_full
-        or not media_info.width
-        or not media_info.height
-    ):
+def _fitted(width: int, height: int, max_height: int | None) -> tuple[int, int]:
+    """A picture's size inside the 16:9 frame of ``max_height``, never upscaled."""
+    if max_height is None:
+        return width, height
+    factor = min(1.0, _even(max_height * 16 / 9) / width, max_height / height)
+    return _even(width * factor), _even(height * factor)
+
+
+def _engine_content(
+    picture: tuple[int, int],
+    engine_width: int,
+    engine_height: int,
+) -> tuple[int, int] | None:
+    """The picture's size fitted in an AI Upscale engine's frame; None when it fills it."""
+    width, height = picture
+    if not width or not height:
         return None
-    return media_info.crop
+    content = (
+        min(engine_width, _even(engine_height * width / height)),
+        min(engine_height, _even(engine_width * height / width)),
+    )
+    return None if content == (engine_width, engine_height) else content
+
+
+def _even(value: float) -> int:
+    return max(2, round(value / 2) * 2)

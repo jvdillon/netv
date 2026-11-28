@@ -112,6 +112,7 @@ async function player({
   viewerIds = true,
   embeddedCaptions = false,
   crop = null,
+  cropReady = null,
 } = {}) {
   isVod = isVod || catchup;
   const elements = new Map();
@@ -399,7 +400,10 @@ async function player({
       } else if (url.startsWith("/transcode/progress/")) {
         data = { duration: transcodedDuration };
       } else if (url.startsWith("/transcode/crop/")) {
-        data = { crop };
+        // The answer is what the server knew when asked, however late it arrives.
+        const answer = crop;
+        if (cropReady) await cropReady;
+        data = { crop: answer };
       } else if (url.includes("/health")) {
         data = {
           playlist: `/transcode/session${sessionNumber}/low.m3u8${
@@ -468,6 +472,9 @@ async function player({
     },
     setCrop: (value) => {
       crop = value;
+    },
+    setCropReady: (value) => {
+      cropReady = value;
     },
     setLiveEdge: (value) => {
       for (const engine of engines) engine.liveSyncPosition = value;
@@ -565,6 +572,25 @@ test("the player shows only the picture once the server finds black bars", async
   // A frame that is all picture restores the plain video.
   p.setCrop({ left: 0, top: 0, width: 1, height: 1 });
   await pollCrop(p);
+  assert.deepEqual(cropStyle(p.video), ["", "", "", "", ""]);
+  assert.deepEqual(p.errors, []);
+});
+
+test("a crop answer arriving after its session ended is dropped", async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const p = await player({
+    crop: { left: 0.125, top: 0, width: 0.75, height: 1 },
+    cropReady: gate,
+  });
+  p.setCropReady(null);
+  p.setCrop(null);
+  await p.elements.get("menu-restart").emit("click");
+  await flush();
+  release();
+  await flush();
   assert.deepEqual(cropStyle(p.video), ["", "", "", "", ""]);
   assert.deepEqual(p.errors, []);
 });

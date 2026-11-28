@@ -164,7 +164,7 @@ async def test_fallback_command_and_cleanup(
         [command] = launcher.commands
         session = transcode.get_session(result["session_id"])
         assert session is not None
-        encoder = (str(output_dir(launcher, 0)), "nvenc+software", expected_resolution, "low", True)
+        encoder = (str(output_dir(launcher, 0)), "nvenc+software", expected_resolution, True)
         source = session.get("audio_info")
         assert command == fast_start.encoder_command(
             *encoder,

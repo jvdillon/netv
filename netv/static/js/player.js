@@ -1138,10 +1138,14 @@
     stopCropPolling();
     const poll = async () => {
       if (!transcodeSessionId) return;
+      // An answer is for the session and polling that asked; a restart replaces both.
+      const asked = { session: transcodeSessionId, timer: cropPollTimerId };
       try {
-        const resp = await fetch(`/transcode/crop/${transcodeSessionId}`);
+        const resp = await fetch(`/transcode/crop/${asked.session}`);
         if (!resp.ok) return;
         const { crop } = await resp.json();
+        if (transcodeSessionId !== asked.session || cropPollTimerId !== asked.timer)
+          return;
         if (!crop) return;
         const full =
           crop.left === 0 && crop.top === 0 && crop.width === 1 && crop.height === 1;
@@ -1149,8 +1153,8 @@
         applyPictureCrop();
       } catch {}
     };
-    poll();
     cropPollTimerId = setInterval(poll, 2000);
+    poll();
   }
 
   function stopCropPolling() {

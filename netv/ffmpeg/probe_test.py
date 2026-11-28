@@ -1169,7 +1169,11 @@ class TestSeriesProbeCachePersistence:
 
         # Add entries the loader must skip or default.
         saved["5"]["episodes"]["4"] = {"audio_codec": "aac"}
-        saved["5"]["episodes"]["5"] = {"video_codec": "h264", "subtitles": [{"index": 1}]}
+        saved["5"]["episodes"]["5"] = {
+            "video_codec": "h264",
+            "width": 0,
+            "subtitles": [{"index": 1}],
+        }
         (probe_state / "series_probe_cache.json").write_text(json.dumps(saved))
 
         existing = media_info(video_codec="mpeg2video")
@@ -1281,6 +1285,112 @@ class TestCropCache:
         assert info is not None
         assert (info.width, info.crop) == (1920, SCOPE)
         assert not has_cached_probe("http://unprobed")
+
+    def test_probes_cached_without_a_frame_width_are_probed_again(
+        self,
+        fake_run: FakeRun,
+        probe_state: Path,
+    ):
+        """A crop needs the frame's width, which caches written before crops lack."""
+        old = {"time": 1.0, "video_codec": "h264", "audio_codec": "aac", "height": 1080}
+        (probe_state / "probe_cache.json").write_text(json.dumps({"http://m": old}))
+        series = {"5": {"name": "S", "mru": 1, "episodes": {"1": old}}}
+        (probe_state / "series_probe_cache.json").write_text(json.dumps(series))
+        probe.load_caches()
+        assert not has_cached_probe("http://m")
+        assert probe._series_probe_cache[5]["episodes"] == {}
+        _ffprobe(fake_run, {"streams": [{**_VIDEO, "width": 1280}]})
+        info, _ = probe_media("http://m", source_id="")
+        assert info is not None
+        assert info.width == 1280
+
+    @pytest.mark.parametrize(("width", "kept"), [(1920, True), (1280, False)])
+    def test_a_re_probe_keeps_the_bars_of_the_same_frame(
+        self,
+        fake_run: FakeRun,
+        probe_state: Path,
+        width: int,
+        kept: bool,
+    ):
+        probe.remember_probe("http://m", media_info(width=1920, height=720))
+        remember_crop("http://m", SCOPE)
+        _ffprobe(fake_run, {"streams": [{**_VIDEO, "width": width}]})
+        fresh, _ = probe_media("http://m", 5, 1, source_id="", use_cache=False)
+        assert fresh is not None
+        assert fresh.crop == (SCOPE if kept else None)
+        assert probe._series_probe_cache[5]["episodes"][1][1] == fresh
+
+    def test_an_episode_sharing_its_series_probe_learns_its_own_bars(self, probe_state: Path):
+        episode = media_info(width=1920)
+        probe._series_probe_cache[5] = {
+            "name": "S",
+            "mru": 1,
+            "episodes": {1: (1.0, episode, list[SubtitleStream]())},
+        }
+        remember_crop("http://e2", SCOPE, series_id=5, episode_id=2)
+        own, _ = probe_media("http://e2", 5, 2, source_id="")
+        assert own is not None
+        assert own.crop == SCOPE
+        assert probe._series_probe_cache[5]["episodes"][1][1] == episode
+        assert probe._series_probe_cache[5].get("mru") == 1
+
+    def test_an_episode_with_its_own_probe_widens_its_own_bars(self, probe_state: Path):
+        own = media_info(width=1920, crop=CropBox(top=0.2, height=0.6))
+        probe._series_probe_cache[5] = {
+            "name": "S",
+            "mru": 1,
+            "episodes": {
+                1: (1.0, media_info(width=1920), list[SubtitleStream]()),
+                2: (1.0, own, list[SubtitleStream]()),
+            },
+        }
+        remember_crop("http://e2", CropBox(top=0.13, height=0.6), series_id=5, episode_id=2)
+        _, widened, _ = probe._series_probe_cache[5]["episodes"][2]
+        assert widened is not None
+        assert widened.crop == CropBox(top=0.13, height=0.67)
+        # Nothing changed the second time, so nothing is written.
+        (probe_state / "series_probe_cache.json").unlink()
+        remember_crop("http://e2", CropBox(top=0.13, height=0.6), series_id=5, episode_id=2)
+        assert not (probe_state / "series_probe_cache.json").exists()
+
+    def test_an_episode_without_an_id_is_episode_zero(self, probe_state: Path):
+        probe._series_probe_cache[5] = {
+            "name": "S",
+            "mru": 0,
+            "episodes": {0: (1.0, media_info(width=1920), list[SubtitleStream]())},
+        }
+        remember_crop("http://e", SCOPE, series_id=5)
+        _, episode, _ = probe._series_probe_cache[5]["episodes"][0]
+        assert episode is not None
+        assert (list(probe._series_probe_cache[5]["episodes"]), episode.crop) == ([0], SCOPE)
+
+    def test_a_movie_with_a_series_id_but_no_series_writes_no_series(self, probe_state: Path):
+        probe.remember_probe("http://m", media_info(width=1920))
+        remember_crop("http://m", SCOPE, series_id=9, episode_id=1)
+        assert (probe_state / "probe_cache.json").exists()
+        assert not (probe_state / "series_probe_cache.json").exists()
+        assert 9 not in probe._series_probe_cache
+
+    def test_a_series_probe_without_video_records_nothing(self, probe_state: Path):
+        probe._series_probe_cache[5] = {
+            "name": "S",
+            "mru": 1,
+            "episodes": {1: (1.0, None, list[SubtitleStream]())},
+        }
+        remember_crop("http://e2", SCOPE, series_id=5, episode_id=2)
+        assert list(probe._series_probe_cache[5]["episodes"]) == [1]
+        assert not has_cached_probe("http://e2")
+
+    def test_only_a_change_is_saved(self, probe_state: Path):
+        url_file = probe_state / "probe_cache.json"
+        remember_crop("http://unprobed", SCOPE, series_id=9, episode_id=1)
+        assert not url_file.exists()
+        assert not (probe_state / "series_probe_cache.json").exists()
+        probe.remember_probe("http://m", media_info(width=1920))
+        remember_crop("http://m", SCOPE)
+        url_file.unlink()
+        remember_crop("http://m", SCOPE)
+        assert not url_file.exists()
 
     def test_an_episode_s_bars_stay_with_that_episode(self, fake_run: FakeRun, probe_state: Path):
         del fake_run

@@ -357,12 +357,14 @@ def remember_probe(url: str, media_info: MediaInfo | None) -> None:
 def remember_crop(
     url: str,
     crop: CropBox,
+    *,
     series_id: int | None = None,
     episode_id: int | None = None,
 ) -> None:
-    """Widen ``url``'s cached picture area by ``crop``, so later transcodes cut its bars.
+    """Widen the picture area of the probe ``url`` plays from, so later transcodes cut its bars.
 
-    Only a probed source records one: the crop needs its frame size.
+    An episode playing from its series' shared probe gets its own entry: its bars are
+    its own. Without a cached probe nothing is recorded: a crop needs the frame size.
 
     Args:
         url: Probed media URL.
@@ -371,15 +373,22 @@ def remember_crop(
         episode_id: Episode cache key.
     """
     with _probe_lock:
-        if url in _probe_cache:
-            _probe_cache[url] = _widened(_probe_cache[url], crop)
-        if series_id is not None and (series := _series_probe_cache.get(series_id)) is not None:
-            episodes = series["episodes"]
+        found = _cached_entry(url, series_id, episode_id)
+        if found is None or (media_info := found[0][1]) is None:
+            return
+        seen = crop if media_info.crop is None else media_info.crop.union(crop)
+        entry = (found[0][0], replace(media_info, crop=seen), found[0][2])
+        url_changed = _probe_cache.get(url) != entry
+        _probe_cache[url] = entry
+        series_changed = False  # pragma: no mutate[truthiness]
+        if series_id in _series_probe_cache:
+            episodes = _series_probe_cache[series_id]["episodes"]
             eid = episode_id if episode_id is not None else 0
-            if eid in episodes:
-                episodes[eid] = _widened(episodes[eid], crop)
-    _save_url_probe_cache()
-    if series_id is not None:
+            series_changed = episodes.get(eid) != entry
+            episodes[eid] = entry
+    if url_changed:
+        _save_url_probe_cache()
+    if series_changed:
         _save_series_probe_cache()
 
 
@@ -591,6 +600,8 @@ def probe_media(
         )
         return media_info, subtitles
     with _probe_lock:
+        # A re-probe of the same frame keeps the bars transcodes learned.
+        media_info = _with_learned_crop(media_info, _probe_cache.get(url))
         _probe_cache[url] = (time.time(), media_info, subtitles)
         # Cache by series_id/episode_id if provided.
         if series_id is not None:
@@ -852,10 +863,12 @@ def _probe_to_cache(
 
 
 def _probe_from_cache(entry: _CachedEpisode) -> _ProbeEntry | None:
-    """One probe read back from disk; None for an entry without video facts."""
+    """One probe read back from disk; None for an entry to probe again."""
     # Use .get() for all fields to handle corrupt/incomplete cache.
     video_codec = entry.get("video_codec", "")
-    if not video_codec:
+    # Probes cached before crops stored no frame width, without which no crop is cut;
+    # probing once more costs a start a second or two.
+    if not video_codec or "width" not in entry:
         return None
     media_info = MediaInfo(
         video_codec=video_codec,
@@ -1013,35 +1026,43 @@ def _cached_probe(
 ) -> tuple[MediaInfo | None, list[SubtitleStream]] | None:
     """The episode's, its series MRU's, or ``url``'s cached probe; None when uncached."""
     with _probe_lock:
-        if series_id is not None and (series := _series_probe_cache.get(series_id)):
-            episodes = series.get("episodes", {})
-            hit = episode_id if episode_id in episodes else series.get("mru")
-            if hit is not None and hit in episodes:
-                log.info(
-                    "Probe cache hit: series=%d episode=%s from=%d",
-                    series_id,
-                    episode_id,
-                    hit,
-                )
-                _, media_info, subtitles = episodes[hit]
-                # Another episode's codecs carry over; its bars may not.
-                if hit != episode_id and media_info is not None and media_info.crop is not None:
-                    media_info = replace(media_info, crop=None)
-                return media_info, subtitles
-        cached = _probe_cache.get(url)
-    if cached is None:
+        found = _cached_entry(url, series_id, episode_id)
+    if found is None:
         return None
-    log.info("Probe cache hit for %s", url[:50])
-    return cached[1], cached[2]
+    (_, media_info, subtitles), hit = found
+    if hit is None:
+        log.info("Probe cache hit for %s", url[:50])
+    else:
+        log.info("Probe cache hit: series=%s episode=%s from=%d", series_id, episode_id, hit)
+    return media_info, subtitles
 
 
-def _widened(entry: _ProbeEntry, crop: CropBox) -> _ProbeEntry:
-    """A cached probe whose picture area also holds ``crop``."""
-    cache_time, media_info, subtitles = entry
-    if media_info is None:
-        return entry
-    seen = crop if media_info.crop is None else media_info.crop.union(crop)
-    return cache_time, replace(media_info, crop=seen), subtitles
+def _cached_entry(
+    url: str,
+    series_id: int | None,
+    episode_id: int | None,
+) -> tuple[_ProbeEntry, int | None] | None:
+    """The probe ``url`` plays from and the episode it was cached for (None for the URL)."""
+    if series_id is not None and (series := _series_probe_cache.get(series_id)):
+        episodes = series.get("episodes", {})
+        hit = episode_id if episode_id in episodes else series.get("mru")
+        if hit is not None and hit in episodes:
+            cache_time, media_info, subtitles = episodes[hit]
+            # Another episode's codecs carry over; its bars may not.
+            if hit != episode_id and media_info is not None and media_info.crop is not None:
+                media_info = replace(media_info, crop=None)
+            return (cache_time, media_info, subtitles), hit
+    cached = _probe_cache.get(url)
+    return None if cached is None else (cached, None)
+
+
+def _with_learned_crop(media_info: MediaInfo, previous: _ProbeEntry | None) -> MediaInfo:
+    """``media_info`` with the crop learned for ``previous``, when its frame is the same."""
+    if previous is None or (old := previous[1]) is None or old.crop is None:
+        return media_info
+    if (old.width, old.height) != (media_info.width, media_info.height):
+        return media_info
+    return replace(media_info, crop=old.crop)
 
 
 def _media_info_from_probe(

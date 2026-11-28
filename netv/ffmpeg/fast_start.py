@@ -13,11 +13,13 @@ from netv.cache import HwAccel
 from netv.ffmpeg.commands import (
     PASSTHROUGH_AUDIO_CODECS,
     build_hls_ffmpeg_cmd,
+    copy_detection_args,
     get_live_hls_list_size,
     http_reconnect_args,
     limit_live_video_bitrate,
     live_video_bitrates,
 )
+from netv.ffmpeg.letterbox import detection_file
 from netv.ffmpeg.probe import MediaInfo
 
 
@@ -129,7 +131,6 @@ def encoder_command(
     directory: str,
     hw: HwAccel,
     resolution: str,
-    quality: str,
     deinterlace_fallback: bool,
     *,
     allow_upscale: bool,
@@ -139,21 +140,19 @@ def encoder_command(
     rendition: str = "low",
     grid_offset: float = 0.0,
 ) -> list[str]:
+    # No quality setting: live output is bitrate-bound (limit_live_video_bitrate), which
+    # replaces every constant-quality option.
     cmd = build_hls_ffmpeg_cmd(
         "pipe:0",
         hw,
         directory,
-        False,
-        [],
-        None,
-        resolution,
-        quality,
-        None,
-        deinterlace_fallback,
+        max_resolution=resolution,
+        deinterlace_fallback=deinterlace_fallback,
         allow_upscale=allow_upscale,
         source=source,
         audio_passthrough=audio_passthrough,
         input_args=(),
+        playlist=f"{rendition}.m3u8",
     )
     cmd[cmd.index("-i") : cmd.index("-i")] = ["-f", "mpegts"]
     cmd[cmd.index("-probesize") + 1] = "5000000"
@@ -222,25 +221,40 @@ def recorder_command(
         True,
         allow_upscale=False,
         input_args=(),
+        detect_bars=False,
     )
     # Stop reading when the program ends; ffmpeg then closes the playlist.
     cmd[cmd.index("-i") : cmd.index("-i")] = ["-f", "mpegts", "-t", str(int(seconds))]
     return cmd
 
 
-def remux_command(directory: str, *, restarting: bool = False) -> list[str]:
+def remux_command(
+    directory: str,
+    hw: HwAccel,
+    source: MediaInfo | None,
+    *,
+    restarting: bool = False,
+) -> list[str]:
     """Stream-copy the relay into the DVR-length rendition.
 
     Takes the encoder's place when the source already plays everywhere: same
-    input, output names, segment length, and source timeline, without decoding.
+    input, output names, segment length, and source timeline. Only bar detection
+    decodes, and only where a hardware decoder makes that cheap.
 
     Args:
         directory: Session directory receiving low.m3u8.
+        hw: Encoder and decode-fallback selection.
+        source: Probed source facts, or None when unknown.
         restarting: Resume an existing rendition after a worker restart.
 
     Returns:
         cmd: FFmpeg arguments.
     """
+    decoder, detection = copy_detection_args(
+        hw,
+        source,
+        f"{directory}/{detection_file('low.m3u8')}",
+    )
     return [
         "ffmpeg",
         "-copyts",
@@ -251,10 +265,12 @@ def remux_command(directory: str, *, restarting: bool = False) -> list[str]:
         # header is written, so the window must reach audio muxed ~0.7 s late.
         "-analyzeduration",
         "800000",
+        *decoder,
         "-f",
         "mpegts",
         "-i",
         "pipe:0",
+        *detection,
         "-map",
         "0:v:0",
         "-map",

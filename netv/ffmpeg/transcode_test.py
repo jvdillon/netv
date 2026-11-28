@@ -25,7 +25,8 @@ from netv import cache, proxy, testing, util
 from netv.ffmpeg import commands, fast_start, probe, transcode
 from netv.ffmpeg.fast_start import master_playlist
 from netv.ffmpeg.fast_start_test import playlist
-from netv.ffmpeg.letterbox import DETECTION_FILE, CropBox
+from netv.ffmpeg.letterbox import CropBox, detection_file
+from netv.ffmpeg.letterbox_test import SCOPE, block, scope_blocks
 from netv.ffmpeg.probe import MediaInfo, SubtitleStream
 from netv.playback_policy import LiveRecoveryPolicy, PlaybackHealth, PlaybackPolicy
 from netv.testing import (
@@ -298,7 +299,6 @@ def _plan(
         user_agent=None,
         hw=hw,
         resolution="1080p",
-        quality="high",
         deinterlace=deinterlace,
         bandwidth_saver=False,
         audio_passthrough=False,
@@ -4872,6 +4872,7 @@ async def test_do_start_vod_with_seek_offset_persists_probe(env: _Env):
             "audio_channels": 2,
             "audio_sample_rate": 48_000,
             "subtitle_codecs": ["subrip"],
+            "width": 0,
             "height": 1080,
             "video_bitrate": 8_000_000,
             "interlaced": True,
@@ -5798,21 +5799,19 @@ async def test_running_pipeline_tolerates_thirty_second_publication_gap(recovery
 # =============================================================================
 
 
-# A 2.40:1 picture letterboxed in 16:9: rows 140-939 of 1080.
-_SCOPE = CropBox(top=0.13, height=0.74)
+def _detected(
+    directory: pathlib.Path,
+    *,
+    seconds: int = 60,
+    playlist: str = "stream.m3u8",
+) -> None:
+    """Write ``seconds`` of a transcode's detections of a ``SCOPE`` picture."""
+    (directory / detection_file(playlist)).write_text(scope_blocks(0, seconds - 1))
 
 
-def _detected(directory: pathlib.Path, *, seconds: int = 60) -> None:
-    """Write what ``seconds`` of a transcode's bar detection reports for ``_SCOPE``."""
-    (directory / DETECTION_FILE).write_text(
-        f"frame:{seconds - 1} pts:{seconds - 1}\nlavfi.cropdetect.x1=0\nlavfi.cropdetect.x2=999\n"
-        "lavfi.cropdetect.y1=130\nlavfi.cropdetect.y2=869\n",
-    )
-
-
-def _letterboxed_movie(crop: CropBox | None = _SCOPE) -> MediaInfo:
+def _letterboxed_movie(crop: CropBox | None = SCOPE, *, video_codec: str = "hevc") -> MediaInfo:
     return MediaInfo(
-        video_codec="hevc",
+        video_codec=video_codec,
         audio_codec="aac",
         pix_fmt="yuv420p",
         width=1920,
@@ -5827,51 +5826,80 @@ def _cached_crop(url: str) -> CropBox | None:
     return info.crop
 
 
+def _software(*, probe_movies: bool = True) -> None:
+    cache.save_server_settings(
+        {
+            **cache.load_server_settings(),
+            "transcode_hw": "software",
+            "max_resolution": "1080p",
+            "probe_movies": probe_movies,
+        },
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_movie_with_known_bars_starts_without_them(env: _Env, tasks: BackgroundTasks):
     del tasks
-    cache.save_server_settings({**cache.load_server_settings(), "transcode_hw": "software"})
+    _software()
     probe.remember_probe("http://movie", _letterboxed_movie())
     result = await transcode._do_start_transcode("http://movie", "movie", None, None, 0)
     session = env.sessions[result["session_id"]]
-    assert session.get("crop") == _SCOPE
+    assert session.get("crop") == SCOPE
     (command,) = env.launcher.commands
     assert _option(command, "-vf").startswith("fps=source_fps,crop=1920:800:0:140,")
     stored = json.loads((pathlib.Path(session["dir"]) / "session.json").read_text())
-    assert stored["crop"] == _SCOPE.to_cache()
+    assert stored["crop"] == SCOPE.to_cache()
+    assert stored["probe"]["width"] == 1920
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session_crop", [None, _SCOPE])
+@pytest.mark.parametrize("session_crop", [None, SCOPE])
 async def test_a_seek_records_the_bars_found_and_keeps_the_session_s_crop(
     env: _Env,
     seek_dir: pathlib.Path,
     session_crop: CropBox | None,
 ):
-    cache.save_server_settings({**cache.load_server_settings(), "transcode_hw": "software"})
+    _software()
     probe.remember_probe("http://movie", _letterboxed_movie(crop=None))
     if session_crop is not None:
         env.sessions["v"]["crop"] = session_crop
     _detected(seek_dir)
     await transcode.seek_transcode("v", 9.0)
-    assert _cached_crop("http://movie") == _SCOPE
+    assert _cached_crop("http://movie") == SCOPE
     (command,) = env.launcher.commands
     # New segments match the ones the session already encoded.
     assert ("crop=" in _option(command, "-vf")) is (session_crop is not None)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session_crop", [None, _SCOPE])
-async def test_a_resume_keeps_the_session_s_crop(
+async def test_a_cropped_session_stays_cropped_whatever_the_settings_became(
+    env: _Env,
+    seek_dir: pathlib.Path,
+):
+    """A source now copyable, or probing now off, must not change the frame size."""
+    _software(probe_movies=False)
+    probe.remember_probe("http://movie", _letterboxed_movie(video_codec="h264"))
+    env.sessions["v"]["crop"] = SCOPE
+    await transcode.seek_transcode("v", 9.0)
+    (command,) = env.launcher.commands
+    assert _option(command, "-c:v") == "libx264"
+    assert _option(command, "-vf").startswith("fps=source_fps,crop=1920:800:0:140,")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_crop", [None, SCOPE])
+async def test_a_resume_keeps_the_session_s_crop_and_records_the_bars_found(
     env: _Env,
     tasks: BackgroundTasks,
     tmp_path: pathlib.Path,
     session_crop: CropBox | None,
 ):
     del tasks
-    cache.save_server_settings({**cache.load_server_settings(), "transcode_hw": "software"})
-    probe.remember_probe("http://ep", _letterboxed_movie())
+    _software()
+    probe.remember_probe("http://ep", _letterboxed_movie(crop=None))
     (tmp_path / "seg000.ts").write_bytes(b"x" * 2000)
+    # The ffmpeg that died left its detections; the next one empties the file.
+    _detected(tmp_path)
     env.sessions["s"] = transcode.TranscodeSession(
         dir=str(tmp_path),
         process=FakeProcess(exited=True),
@@ -5885,6 +5913,38 @@ async def test_a_resume_keeps_the_session_s_crop(
     (command,) = env.launcher.commands
     # Appended segments continue the playlist, so they keep its frame size.
     assert ("crop=" in _option(command, "-vf")) is (session_crop is not None)
+    assert _cached_crop("http://ep") == SCOPE
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_episode_records_its_own_bars(
+    env: _Env,
+    tasks: BackgroundTasks,
+    tmp_path: pathlib.Path,
+):
+    """It played from its series' shared probe; the bars found are recorded as its own."""
+    del tasks
+    _software()
+    probe._series_probe_cache[5] = {
+        "name": "S",
+        "mru": 1,
+        "episodes": {1: (1.0, _letterboxed_movie(crop=None), list[SubtitleStream]())},
+    }
+    (tmp_path / "seg000.ts").write_bytes(b"x" * 2000)
+    _detected(tmp_path)
+    env.sessions["s"] = transcode.TranscodeSession(
+        dir=str(tmp_path),
+        process=FakeProcess(exited=True),
+        url="http://ep2",
+        is_vod=True,
+        started=_NOW,
+        series_id=5,
+        episode_id=2,
+    )
+    assert await transcode._try_reuse_session("s", "http://ep2", "series") is not None
+    _, episode, _ = probe._series_probe_cache[5]["episodes"][2]
+    assert episode is not None
+    assert episode.crop == SCOPE
 
 
 @pytest.mark.parametrize(("url", "recorded"), [("http://vod", True), (ARCHIVE_URL, False)])
@@ -5904,7 +5964,7 @@ def test_stopping_a_movie_records_the_bars_found(
         started=_NOW,
     )
     asyncio.run(transcode.stop_session("s", force=True))
-    assert _cached_crop(url) == (_SCOPE if recorded else None)
+    assert _cached_crop(url) == (SCOPE if recorded else None)
 
 
 def test_stopping_live_records_no_bars(env: _Env, tmp_path: pathlib.Path):
@@ -5915,15 +5975,27 @@ def test_stopping_live_records_no_bars(env: _Env, tmp_path: pathlib.Path):
     assert _cached_crop("http://live") is None
 
 
-def test_live_players_hide_the_bars_every_sample_had(env: _Env, tmp_path: pathlib.Path):
-    env.sessions["live"] = _live(tmp_path)
-    env.sessions["live"]["username"] = "u"
+def test_live_players_follow_the_channel_s_bars(env: _Env, tmp_path: pathlib.Path):
+    """An ad's full frame passes; the show's bars hide again half a minute later."""
+    env.sessions["live"] = _fast_health_session(tmp_path, bandwidth_saver=False)
+    path = tmp_path / detection_file("low.m3u8")
+    path.write_text(scope_blocks(0, 3))
     assert transcode.crop_view("live", "u") is None
-    _detected(tmp_path, seconds=4)
+    path.write_text(scope_blocks(0, 4))
+    assert transcode.crop_view("live", "u") == SCOPE
+    full = "".join(block(frame, 0, 999, 0, 999) for frame in range(5, 15))
+    path.write_text(scope_blocks(0, 4) + full)
+    assert transcode.crop_view("live", "u") == CropBox()
+    path.write_text(scope_blocks(0, 4) + full + scope_blocks(15, 44))
+    assert transcode.crop_view("live", "u") == SCOPE
+
+
+def test_a_live_player_reads_the_rendition_it_is_served(env: _Env, tmp_path: pathlib.Path):
+    env.sessions["live"] = _fast_health_session(tmp_path, bandwidth_saver=False)
+    _detected(tmp_path, playlist="up.m3u8")
     assert transcode.crop_view("live", "u") is None
-    # Players hide the bars after five seconds; the box only grows as more is seen.
-    _detected(tmp_path, seconds=5)
-    assert transcode.crop_view("live", "u") == _SCOPE
+    env.sessions["live"]["rendition"] = "up"
+    assert transcode.crop_view("live", "u") == SCOPE
 
 
 def test_a_cropped_movie_shows_only_the_bars_its_crop_missed(env: _Env, tmp_path: pathlib.Path):
@@ -5942,14 +6014,31 @@ def test_crop_view_of_another_user_s_session_is_not_found(env: _Env, tmp_path: p
         assert (error.value.status_code, error.value.detail) == (404, "Session not found")
 
 
-def test_recovery_restores_the_session_s_crop(env: _Env):
+def test_recovery_restores_the_session_s_crop_and_frame_size(env: _Env):
+    probe_facts = {
+        "video_codec": "h264",
+        "audio_codec": "aac",
+        "pix_fmt": "yuv420p",
+        "width": 1920,
+        "height": 1080,
+        "audio_tracks": list[str](),
+    }
     _vod_dir(
         env.root,
         "vod1",
-        {"session_id": "vod1", "url": "http://m.mp4", "is_vod": True, "crop": _SCOPE.to_cache()},
+        {
+            "session_id": "vod1",
+            "url": "http://m.mp4",
+            "is_vod": True,
+            "crop": SCOPE.to_cache(),
+            "probe": probe_facts,
+        },
     )
     transcode.cleanup_and_recover_sessions()
-    assert env.sessions["vod1"].get("crop") == _SCOPE
+    assert env.sessions["vod1"].get("crop") == SCOPE
+    info, _ = probe.probe_media("http://m.mp4", source_id="")
+    assert info is not None
+    assert info.width == 1920
 
 
 if __name__ == "__main__":

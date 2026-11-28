@@ -77,7 +77,7 @@ from netv.ffmpeg.fast_start import (
     splice_point,
     surround_audio_bitrate,
 )
-from netv.ffmpeg.letterbox import CachedCrop, CropBox, detected_crop
+from netv.ffmpeg.letterbox import CachedCrop, CropBox, detected_crop, detection_file
 from netv.ffmpeg.probe import (
     CachedAudioTrack,
     MediaInfo,
@@ -203,7 +203,6 @@ class _FastLivePlan:
     user_agent: str | None
     hw: HwAccel
     resolution: str
-    quality: str
     deinterlace: bool
     bandwidth_saver: bool
     # Whether the client can play Dolby audio, not whether this source has it.
@@ -249,12 +248,11 @@ class _FastLivePlan:
             and self.dvr
             and can_remux_live(source, self.resolution, audio_passthrough=self.audio_passthrough)
         ):
-            return remux_command(directory, restarting=restarting), "remux"
+            return remux_command(directory, self.hw, source, restarting=restarting), "remux"
         cmd = encoder_command(
             directory,
             self.hw,
             self.resolution,
-            self.quality,
             self.deinterlace,
             allow_upscale=upscale,
             source=source,
@@ -336,6 +334,7 @@ class _SessionProbe(TypedDict, total=False):
     audio_channels: int
     audio_sample_rate: int
     subtitle_codecs: list[str] | None
+    width: int
     height: int
     video_bitrate: int
     interlaced: bool
@@ -790,6 +789,7 @@ def cleanup_and_recover_sessions() -> None:
                     audio_sample_rate=p.get("audio_sample_rate", 0),
                     subtitle_codecs=p.get("subtitle_codecs"),
                     duration=info.get("duration", 0),
+                    width=p.get("width", 0),
                     height=p.get("height", 0),
                     video_bitrate=p.get("video_bitrate", 0),
                     interlaced=p.get("interlaced", False),
@@ -914,6 +914,8 @@ class _SessionSnapshot:
     username: str = ""
     source_id: str = ""
     crop: CropBox | None = None
+    series_id: int | None = None
+    episode_id: int | None = None
 
 
 # ===========================================================================
@@ -1241,8 +1243,13 @@ def crop_view(session_id: str, username: str) -> CropBox | None:
     if session is None:
         raise fastapi.HTTPException(404, "Session not found")
     # A tight early box shows a little less picture until it widens; the encoder
-    # cache, which cuts pixels for good, waits the full minute.
-    seen = detected_crop(session["dir"], min_samples=5)
+    # cache, which cuts pixels for good, waits the full minute. A live channel's box
+    # spans its last half minute, so it follows the channel from ads to shows.
+    seen = detected_crop(
+        f"{session['dir']}/{detection_file(playlist_file(session))}",
+        min_samples=5,
+        window=0 if session.get("is_vod", False) else 30,
+    )
     if seen is None:
         return None
     return seen.within(session.get("crop", CropBox()))
@@ -1355,12 +1362,13 @@ async def seek_transcode(
     # Resolve HLS master playlist to highest bandwidth variant.
     url = await asyncio.to_thread(resolve_hls_master_playlist, info.url, info.source_id)
 
-    # Use probe_series if series_id, else probe_movies.
+    # Use probe_series if series_id, else probe_movies. A cropped session needs the frame
+    # size its crop was cut from; its probe is cached, so this costs no ffprobe.
     if info.series_id is not None and info.series_id != 0:
         do_probe = settings["probe_series"]
     else:
         do_probe = settings["probe_movies"]
-    if do_probe:
+    if do_probe or info.crop is not None:
         media_info = _user_audio(
             (
                 await asyncio.to_thread(
@@ -1375,7 +1383,6 @@ async def seek_transcode(
             )[0],
             info.username,
         )
-        media_info = _with_crop(media_info, info.crop)
     else:
         media_info = None
 
@@ -1408,6 +1415,7 @@ async def seek_transcode(
         None,
         audio_passthrough=info.audio_passthrough,
         input_args=proxy.ffmpeg_input_args(url, info.source_id),
+        crop=info.crop,
     )
     i_idx = cmd.index("-i")
     cmd.insert(i_idx, str(seek_time))
@@ -2010,6 +2018,8 @@ def _get_session_snapshot(session_id: str) -> _SessionSnapshot | None:
             username=session.get("username", ""),
             source_id=session.get("source_id", ""),
             crop=session.get("crop"),
+            series_id=session.get("series_id"),
+            episode_id=session.get("episode_id"),
         )
 
 
@@ -2191,20 +2201,25 @@ async def _handle_existing_vod_session(
 
     # Resolve HLS master playlist to highest bandwidth variant.
     url = await asyncio.to_thread(resolve_hls_master_playlist, url, snap.source_id)
+    # The ffmpeg that died left its detections; the next one empties the file.
+    await asyncio.to_thread(
+        _remember_detected_crop,
+        url,
+        snap.output_dir,
+        snap.series_id,
+        snap.episode_id,
+    )
 
     media_info = (
-        _with_crop(
-            _user_audio(
-                (
-                    await asyncio.to_thread(
-                        functools.partial(probe_media, url, source_id=snap.source_id),
-                    )
-                )[0],
-                snap.username,
-            ),
-            snap.crop,
+        _user_audio(
+            (
+                await asyncio.to_thread(
+                    functools.partial(probe_media, url, source_id=snap.source_id),
+                )
+            )[0],
+            snap.username,
         )
-        if do_probe
+        if do_probe or snap.crop is not None
         else None
     )
     cmd = build_hls_ffmpeg_cmd(
@@ -2220,6 +2235,7 @@ async def _handle_existing_vod_session(
         None,
         audio_passthrough=snap.audio_passthrough,
         input_args=proxy.ffmpeg_input_args(url, snap.source_id),
+        crop=snap.crop,
     )
 
     i_idx = cmd.index("-i")
@@ -2357,6 +2373,8 @@ async def _do_start_transcode(
         dir=get_transcode_dir(),
     )
     playlist_path = pathlib.Path(output_dir) / "stream.m3u8"
+    # Decided once: every later ffmpeg of the session cuts the same crop.
+    crop = encoder_crop(media_info, max_resolution, allow_upscale=not is_archive)
     cmd = build_hls_ffmpeg_cmd(
         url,
         hw,
@@ -2371,9 +2389,9 @@ async def _do_start_transcode(
         allow_upscale=not is_archive,
         audio_passthrough=audio_passthrough,
         input_args=proxy.ffmpeg_input_args(url, source_id),
+        crop=crop,
     )
     passthrough_used = uses_audio_passthrough(media_info, audio_passthrough)
-    crop = encoder_crop(media_info, max_resolution, allow_upscale=not is_archive)
     if old_seek_offset > 0:
         i_idx = cmd.index("-i")
         cmd.insert(i_idx, str(old_seek_offset))
@@ -2451,6 +2469,7 @@ async def _do_start_transcode(
                 "audio_channels": media_info.audio_channels,
                 "audio_sample_rate": media_info.audio_sample_rate,
                 "subtitle_codecs": media_info.subtitle_codecs,
+                "width": media_info.width,
                 "height": media_info.height,
                 "video_bitrate": media_info.video_bitrate,
                 "interlaced": media_info.interlaced,
@@ -3037,7 +3056,6 @@ async def _start_fast_live(
             user_agent=get_user_agent(),
             hw=settings["transcode_hw"],
             resolution=_live_resolution(settings, bandwidth_saver=bandwidth_saver),
-            quality="low" if bandwidth_saver else settings.get("quality", "high"),
             deinterlace=deinterlace,
             bandwidth_saver=bandwidth_saver,
             audio_passthrough=audio_passthrough,
@@ -3371,11 +3389,6 @@ def _user_audio(media_info: MediaInfo | None, username: str) -> MediaInfo | None
     return with_audio_language(media_info, _audio_lang(username))
 
 
-def _with_crop(media_info: MediaInfo | None, crop: CropBox | None) -> MediaInfo | None:
-    """``media_info`` cutting ``crop``, the crop its session's earlier segments used."""
-    return None if media_info is None else replace(media_info, crop=crop)
-
-
 def _remember_detected_crop(
     url: str,
     directory: str,
@@ -3383,9 +3396,9 @@ def _remember_detected_crop(
     episode_id: int | None,
 ) -> None:
     """Cache the picture area a VOD transcode detected, for its later transcodes."""
-    crop = detected_crop(directory)
+    crop = detected_crop(f"{directory}/{detection_file('stream.m3u8')}")
     if crop is not None:
-        remember_crop(url, crop, series_id, episode_id)
+        remember_crop(url, crop, series_id=series_id, episode_id=episode_id)
 
 
 def _admit(session_id: str, username: str) -> None:

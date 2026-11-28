@@ -357,7 +357,6 @@ def _workers(directory: str, *, restarting: bool = False) -> list[list[str]]:
             directory,
             hardware,
             "1080p" if upscale else "720p",
-            "low",
             False,
             allow_upscale=upscale,
             restarting=restarting,
@@ -365,7 +364,7 @@ def _workers(directory: str, *, restarting: bool = False) -> list[list[str]]:
         for hardware in ("software", "nvenc+software", "amf+software", "qsv", "vaapi")
         for upscale in (False, True)
     ]
-    return [*encoders, fast_start.remux_command(directory, restarting=restarting)]
+    return [*encoders, fast_start.remux_command(directory, "software", None, restarting=restarting)]
 
 
 def test_workers_read_the_relay_from_stdin(tmp_path: pathlib.Path):
@@ -420,7 +419,7 @@ def test_encoders_add_no_startup_delay(tmp_path: pathlib.Path):
 
 def test_the_upscale_rendition_publishes_beside_the_plain_one():
     """The AI Upscale worker writes up.m3u8 so the plain rendition keeps playing meanwhile."""
-    args = ("/s", "nvenc+software", "1080p", "high", False)
+    args = ("/s", "nvenc+software", "1080p", False)
     cmd = fast_start.encoder_command(*args, allow_upscale=True, rendition="up")
     assert cmd[-1] == "/s/up.m3u8"
     assert cmd[cmd.index("-hls_segment_filename") + 1] == "/s/up_%06d.ts"
@@ -514,6 +513,8 @@ def test_recorder_reads_the_relay_and_stops_with_the_program():
     assert cmd[cmd.index("-hls_playlist_type") + 1] == "event"
     assert cmd[cmd.index("-hls_list_size") + 1] == "0"
     assert not any("dnn_processing" in arg for arg in cmd)
+    # Nothing serves a recording's bars to a player.
+    assert "-filter:v" not in cmd
     # Without probe facts ffmpeg analyzes the stream itself.
     unprobed = fast_start.recorder_command("/r", "software", "1080p", "high", 60, None)
     assert "-analyzeduration" in unprobed
@@ -576,7 +577,7 @@ def test_encoder_keeps_surround_audio(tmp_path: pathlib.Path, upscale: bool):
         audio_channels=6,
         audio_sample_rate=48_000,
     )
-    args = (str(tmp_path), "software", "1080p" if upscale else "720p", "low", False)
+    args = (str(tmp_path), "software", "1080p" if upscale else "720p", False)
     aac = fast_start.encoder_command(*args, allow_upscale=upscale, source=audio)
     assert aac[aac.index("-c:a") + 1] == "aac"
     assert aac[aac.index("-af") + 1] == "aformat=channel_layouts=5.1"
@@ -610,7 +611,6 @@ def test_encoder_command_for_an_interlaced_surround_broadcast(
         "/s",
         "nvenc+software",
         "1080p",
-        "high",
         False,
         allow_upscale=False,
         source=source,
@@ -646,7 +646,7 @@ def test_encoder_command_for_an_interlaced_surround_broadcast(
         "-i",
         "pipe:0",
         # The player hides bars that every sampled frame of the channel had.
-        *detection_args("/s", "cuda", is_10bit=False),
+        *detection_args("/s/low.cropdetect.txt", "cuda", is_10bit=False, cumulative=False),
         "-map",
         "0:v:0",
         "-map",
@@ -737,7 +737,6 @@ def test_encoder_uses_bounded_bitrate(
         str(tmp_path),
         hardware,
         resolution,
-        "high",
         False,
         allow_upscale=True,
     )
@@ -751,7 +750,6 @@ def test_encoder_uses_bounded_bitrate(
         str(tmp_path),
         hardware,
         "720p",
-        "low",
         False,
         allow_upscale=False,
     )
@@ -769,7 +767,7 @@ def test_encoders_decode_on_gpu_when_source_codec_is_known(
     programs.program("nvidia-smi", Program(stdout="NVIDIA GeForce GTX TITAN X, 5.2\n"))
     monkeypatch.setattr(commands, "_gpu_nvdec_codecs", None)
     for upscale in (False, True):
-        args = (str(tmp_path), "nvenc+software", "1080p", "high", False)
+        args = (str(tmp_path), "nvenc+software", "1080p", False)
         h264 = MediaInfo(video_codec="h264", audio_codec="", pix_fmt="")
         cmd = fast_start.encoder_command(*args, allow_upscale=upscale, source=h264)
         assert cmd[cmd.index("-hwaccel") + 1] == "cuda"
@@ -832,7 +830,6 @@ def fast_session(
         user_agent=None,
         hw="software",
         resolution="720p" if bandwidth_saver else "1080p",
-        quality="high",
         deinterlace=False,
         bandwidth_saver=bandwidth_saver,
         audio_passthrough=False,
@@ -882,8 +879,8 @@ def test_health_learns_full_quality_bitrate_then_saver_recovers(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("bandwidth_saver", "resolution", "quality", "bitrate", "upscale"),
-    [(False, "4k", "high", "16000000", True), (True, "720p", "low", "4000000", False)],
+    ("bandwidth_saver", "resolution", "bitrate", "upscale"),
+    [(False, "4k", "16000000", True), (True, "720p", "4000000", False)],
 )
 @pytest.mark.parametrize("segment_duration", [0.5, 2, 30])
 async def test_shared_session_runs_one_worker_fed_by_the_relay(
@@ -895,7 +892,6 @@ async def test_shared_session_runs_one_worker_fed_by_the_relay(
     segment_duration: float,
     bandwidth_saver: bool,
     resolution: str,
-    quality: str,
     bitrate: str,
     upscale: bool,
 ):
@@ -928,7 +924,7 @@ async def test_shared_session_runs_one_worker_fed_by_the_relay(
     assert "audio_info" in session
     assert session["audio_info"] is not None
     assert session["audio_info"].height == 1080
-    encoder = (str(directory), "software", resolution, quality, True)
+    encoder = (str(directory), "software", resolution, True)
     assert worker == fast_start.encoder_command(
         *encoder,
         allow_upscale=upscale,
@@ -1305,9 +1301,9 @@ def test_remux_command_copies_the_relay_into_the_dvr_window(
 ):
     configure(tmp_path, live_dvr_mins=30)
     command = (
-        fast_start.remux_command("/s", restarting=True)
+        fast_start.remux_command("/s", "software", None, restarting=True)
         if restarting
-        else fast_start.remux_command("/s")
+        else fast_start.remux_command("/s", "software", None)
     )
     assert command == [
         "ffmpeg",
@@ -1345,14 +1341,77 @@ def test_remux_command_copies_the_relay_into_the_dvr_window(
     ]
 
 
+def test_nvdec_finds_the_bars_of_a_copied_channel(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(commands, "_gpu_nvdec_codecs", {"h264"})
+    source = MediaInfo(video_codec="h264", audio_codec="aac", pix_fmt="yuv420p", height=1080)
+    command = fast_start.remux_command("/s", "nvenc+software", source)
+    i = command.index("-i")
+    assert command[i - 6 : i] == [
+        "-hwaccel",
+        "cuda",
+        "-hwaccel_output_format",
+        "cuda",
+        "-f",
+        "mpegts",
+    ]
+    detect = detection_args("/s/low.cropdetect.txt", "cuda", is_10bit=False, cumulative=False)
+    assert command[i + 2 : i + 2 + len(detect) + 1] == [*detect, "-map"]
+    # The channel itself is still copied.
+    assert command[command.index("-c") + 1] == "copy"
+
+
+@pytest.mark.parametrize("deinterlace", [False, True])
+def test_an_unprobed_worker_deinterlaces_and_scales_as_asked(deinterlace: bool):
+    cmd = fast_start.encoder_command("/s", "software", "720p", deinterlace, allow_upscale=False)
+    assert ("yadif" in cmd[cmd.index("-vf") + 1]) is deinterlace
+    assert "scale=-2:min(ih\\,720)" in cmd[cmd.index("-vf") + 1]
+
+
+@pytest.mark.parametrize("allow_upscale", [False, True])
+def test_only_the_upscale_worker_upscales(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    allow_upscale: bool,
+):
+    (tmp_path / "2x-nomosuni-compact_720p_fp16.engine").write_bytes(b"engine")
+    monkeypatch.setattr(commands, "_sr_engine_dir", str(tmp_path))
+    cache.save_server_settings({**cache.load_server_settings(), "sr_model": "on"})
+    source = MediaInfo(video_codec="h264", audio_codec="aac", pix_fmt="yuv420p", height=720)
+    cmd = fast_start.encoder_command(
+        "/s",
+        "nvenc+software",
+        "1080p",
+        False,
+        allow_upscale=allow_upscale,
+        source=source,
+    )
+    assert ("dnn_processing" in cmd[cmd.index("-vf") + 1]) is allow_upscale
+
+
+def test_each_live_worker_writes_its_own_detections():
+    """The plain and upscaled workers run side by side in one directory."""
+    for rendition in ("low", "up"):
+        cmd = fast_start.encoder_command(
+            "/s",
+            "software",
+            "1080p",
+            False,
+            allow_upscale=False,
+            rendition=rendition,
+        )
+        assert f"file=\\'/s/{rendition}.cropdetect.txt\\'" in cmd[cmd.index("-filter:v") + 1]
+
+
 @pytest.mark.asyncio
 async def test_dvr_copyable_source_stream_copies_the_relay(
     tmp_path: pathlib.Path,
     programs: FakeRun,
     launcher: ProcessLauncher,
     upstreams: FakeUpstreams,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """DVR of a copy-compatible source remuxes the relay's bytes; upstream is opened once."""
+    monkeypatch.setattr(commands, "_gpu_nvdec_codecs", set())
     configure(tmp_path, live_dvr_mins=60)
     programs.program("ffprobe", Program(stdout=ffprobe_source("h264")), when="-show_streams")
     task = asyncio.create_task(transcode.start_transcode(PROVIDER))
@@ -1361,7 +1420,7 @@ async def test_dvr_copyable_source_stream_copies_the_relay(
     assert result["playlist"] == f"/transcode/{result['session_id']}/low.m3u8"
     assert "master_playlist" in result
     [remux_cmd] = launcher.commands
-    assert remux_cmd == fast_start.remux_command(str(directory))
+    assert remux_cmd == fast_start.remux_command(str(directory), "software", None)
     # The DVR window: 60 minutes of 1-second segments.
     assert remux_cmd[remux_cmd.index("-hls_list_size") + 1] == "3600"
     # Routing probes the relay's sample; nothing else opens the upstream URL.

@@ -19,13 +19,14 @@ from netv.ffmpeg.commands import (
     _get_gpu_nvdec_codecs,
     build_hls_ffmpeg_cmd,
     can_remux_live,
+    copy_detection_args,
     encoder_crop,
     get_live_hls_list_size,
     get_transcode_dir,
     http_reconnect_args,
     limit_live_video_bitrate,
 )
-from netv.ffmpeg.letterbox import DETECTION_FILE, CropBox, detection_args
+from netv.ffmpeg.letterbox import CropBox, detection_args, detection_file
 from netv.ffmpeg.letterbox_test import SCOPE
 from netv.ffmpeg.probe import MediaInfo, SubtitleStream
 from netv.ffmpeg.probe_test import media_info, option, save_home_lineup
@@ -179,7 +180,7 @@ class TestBuildVideoArgs:
             use_hw_pipeline=False,
             max_resolution="4k",
             quality="high",
-            source_height=720,
+            picture=(0, 720),
         )
 
         assert pre[-2:] == ["-filter_threads", "4"]
@@ -221,7 +222,7 @@ class TestBuildVideoArgs:
     ):
         engine = _enable_sr(monkeypatch, tmp_path, model="retired-model")
 
-        video_filter = _build_sr_filter(1080, 2160)
+        video_filter = _build_sr_filter((0, 1080), 2160)
 
         assert f"model={engine}" in video_filter
 
@@ -647,7 +648,12 @@ class TestHlsAssemblyContract:
                 expected += ["-segment_list_flags", "+live"]
             expected += [f"/output/sub{number}_%06d.vtt"]
         if engine is not None or not has_media:
-            expected += detection_args("/output", "", is_10bit=False)
+            expected += detection_args(
+                "/output/stream.cropdetect.txt",
+                "",
+                is_10bit=False,
+                cumulative=is_vod,
+            )
         expected += [
             "-map",
             "0:v:0",
@@ -1502,7 +1508,7 @@ def test_init_sets_settings_and_engine_dir(monkeypatch: pytest.MonkeyPatch, prob
     # cache.initialize resolves a path still at its legacy default, so this proves it ran.
     monkeypatch.setattr(cache, "LOGOS_DIR", cache.APP_DIR / ".cache" / "logos")
     (probe_state / "series_probe_cache.json").write_text(
-        json.dumps({"4": {"name": "Show", "episodes": {"1": {"video_codec": "h264"}}}}),
+        json.dumps({"4": {"name": "Show", "episodes": {"1": {"video_codec": "h264", "width": 0}}}}),
     )
     settings = _server_settings()
     settings["sr_model"] = "x"
@@ -1553,7 +1559,7 @@ def test_hls_media_info_adds_hls_demuxer_options():
 class TestSrEngineSelection:
     def test_no_engine_dir(self, probe_state: Path):
         assert _find_sr_engine(720) is None
-        assert _build_sr_filter(720, 1080) == ""
+        assert _build_sr_filter((0, 720), 1080) == ""
 
     def test_missing_engine_dir(self, monkeypatch: pytest.MonkeyPatch, probe_state: Path):
         monkeypatch.setattr(commands, "_sr_engine_dir", str(probe_state / "missing"))
@@ -1565,7 +1571,7 @@ class TestSrEngineSelection:
         _enable_sr(monkeypatch, engine_dir).unlink()
         (engine_dir / "2x-nomosuni-compact_bigp_fp16.engine").write_bytes(b"")
         assert _find_sr_engine(720) is None
-        assert _build_sr_filter(720, 1080) == ""
+        assert _build_sr_filter((0, 720), 1080) == ""
 
     def test_failed_probe_uses_largest_engine(
         self,
@@ -1596,7 +1602,7 @@ class TestSrEngineSelection:
     ):
         (probe_state / "2x-nomosuni-compact_720p_fp16.engine").write_bytes(b"")
         monkeypatch.setattr(commands, "_sr_engine_dir", str(probe_state))
-        assert _build_sr_filter(480, 1080) == ""
+        assert _build_sr_filter((0, 480), 1080) == ""
 
     def test_filter_skipped_when_source_meets_target(
         self,
@@ -1608,8 +1614,8 @@ class TestSrEngineSelection:
         _enable_sr(monkeypatch, engine_dir).unlink()
         engine = engine_dir / "2x-nomosuni-compact_1080p_fp16.engine"
         engine.write_bytes(b"")
-        assert _build_sr_filter(1080, 1080) == ""
-        no_target = _build_sr_filter(720, 0)
+        assert _build_sr_filter((0, 1080), 1080) == ""
+        no_target = _build_sr_filter((0, 720), 0)
         assert no_target.endswith(f"dnn_processing=dnn_backend=tensorrt:model={engine}")
         assert "scale_cuda" not in no_target
 
@@ -2252,13 +2258,15 @@ def _letterboxed(
     crop: CropBox | None = SCOPE,
     video_codec: str = "hevc",
     width: int = 1920,
+    height: int = 1080,
     interlaced: bool = False,
     is_10bit: bool = False,
 ) -> MediaInfo:
-    """A probed 1080p source with detected bars; as hevc, no client plays it copied."""
+    """A probed source with a learned picture area; as hevc, no client plays it copied."""
     return media_info(
         video_codec=video_codec,
         width=width,
+        height=height,
         crop=crop,
         interlaced=interlaced,
         is_10bit=is_10bit,
@@ -2269,8 +2277,32 @@ def _gpu(run: FakeRun) -> None:
     run.program("nvidia-smi", Program(stdout="NVIDIA GeForce GTX 960, 5.2\n"))
 
 
-class TestLetterbox:
-    def test_encoder_crop_needs_a_box_a_frame_size_and_a_reencode(self):
+def _cropped(
+    media: MediaInfo | None = None,
+    *,
+    hw: HwAccel = "software",
+    max_resolution: str = "1080p",
+    crop: CropBox | None = SCOPE,
+    is_vod: bool = True,
+) -> list[str]:
+    return build_hls_ffmpeg_cmd(
+        "input",
+        hw,
+        "/out",
+        is_vod,
+        media_info=_letterboxed() if media is None else media,
+        max_resolution=max_resolution,
+        input_args=(),
+        crop=crop,
+    )
+
+
+def _vf(cmd: list[str]) -> str:
+    return cmd[cmd.index("-vf") + 1] if "-vf" in cmd else ""
+
+
+class TestEncoderCrop:
+    def test_needs_a_box_a_frame_size_and_a_reencode(self):
         assert encoder_crop(_letterboxed(), "1080p") == SCOPE
         assert encoder_crop(None, "1080p") is None
         assert encoder_crop(_letterboxed(crop=None), "1080p") is None
@@ -2281,7 +2313,7 @@ class TestLetterbox:
         assert encoder_crop(_letterboxed(video_codec="h264"), "720p") == SCOPE
 
     @pytest.mark.parametrize("allow_upscale", [True, False])
-    def test_encoder_crop_of_an_upscaled_source(
+    def test_of_an_upscaled_source(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
@@ -2291,30 +2323,194 @@ class TestLetterbox:
         crop = encoder_crop(_letterboxed(video_codec="h264"), "1080p", allow_upscale=allow_upscale)
         assert crop == (SCOPE if allow_upscale else None)
 
-    def test_reencodes_detect_bars_in_an_output_before_the_main_one(self):
-        media = _letterboxed(crop=None)
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            "software",
-            "/out",
-            True,
-            media_info=media,
-            input_args=(),
+
+class TestCrop:
+    def test_only_the_crop_passed_is_cut(self):
+        """A learned picture area alone changes nothing: the session decides once."""
+        assert "crop=" not in _vf(_cropped(crop=None))
+
+    def test_a_crop_re_encodes_a_source_that_would_be_copied(self):
+        """Every segment of a cropped session has the same frame size."""
+        cmd = _cropped(_letterboxed(video_codec="h264"))
+        assert _vf(cmd).startswith("fps=source_fps,crop=1920:800:0:140,")
+
+    @pytest.mark.parametrize(
+        "media",
+        [None, MediaInfo(video_codec="h264", audio_codec="", pix_fmt="")],
+    )
+    def test_a_crop_needs_the_frame_size(self, media: MediaInfo | None):
+        with pytest.raises(ValueError, match="frame size"):
+            build_hls_ffmpeg_cmd(
+                "input",
+                "software",
+                "/o",
+                True,
+                media_info=media,
+                input_args=(),
+                crop=SCOPE,
+            )
+
+    @pytest.mark.parametrize(
+        ("max_resolution", "scale"),
+        [
+            ("1080p", "1920:800"),
+            ("720p", "1280:534"),
+            ("480p", "854:356"),
+            ("original", "1920:800"),
+        ],
+    )
+    def test_the_picture_fits_the_resolution_s_16_9_frame(self, max_resolution: str, scale: str):
+        """A 1080p cap is 1920x1080: a wide picture is never made taller than it was."""
+        assert _vf(_cropped(max_resolution=max_resolution)) == (
+            f"fps=source_fps,crop=1920:800:0:140,scale={scale},format=yuv420p"
         )
-        detect = detection_args("/out", "", is_10bit=False)
+
+    def test_a_picture_is_never_upscaled_to_fit(self):
+        media = _letterboxed(width=1280, height=720)
+        assert (
+            _vf(_cropped(media))
+            == "fps=source_fps,crop=1280:536:0:92,scale=1280:536,format=yuv420p"
+        )
+
+    def test_interlaced_crops_keep_whole_field_pairs(self):
+        media = _letterboxed(crop=None, interlaced=True)
+        cmd = _cropped(media, crop=CropBox(top=0.125, height=0.75))
+        assert _vf(cmd).startswith("fps=source_fps,crop=1920:816:0:132,yadif=0:-1:1,")
+
+    @pytest.mark.parametrize(
+        ("max_resolution", "size"),
+        [("720p", "1280:534"), ("1080p", "1920:800"), ("original", "1920:800")],
+    )
+    def test_cuda_frames_crop_at_an_explicit_size(
+        self,
+        fake_run: FakeRun,
+        max_resolution: str,
+        size: str,
+    ):
+        _gpu(fake_run)
+        cmd = _cropped(
+            _letterboxed(video_codec="h264", interlaced=True),
+            hw="nvenc+software",
+            max_resolution=max_resolution,
+        )
+        assert "-hwaccel" in cmd
+        # scale_cuda sizes from the uncropped frame, so -2 would squash the picture.
+        assert _vf(cmd) == (
+            f"fps=source_fps,yadif_cuda=0:-1:1,crop=1920:804:0:136,scale_cuda={size}:format=nv12"
+            if False
+            else f"fps=source_fps,yadif_cuda=0:-1:1,crop=1920:800:0:140,scale_cuda={size}:format=nv12"
+        )
+
+    @pytest.mark.parametrize(
+        ("hw", "scale"),
+        [
+            ("vaapi", "scale_vaapi=w=1280:h=534:format=nv12"),
+            ("qsv", "scale_qsv=w=1280:h=534:format=nv12"),
+            ("nvenc+vaapi", "scale_cuda=1280:534:format=nv12"),
+            ("amf+vaapi", "scale=1280:534,format=nv12"),
+        ],
+    )
+    def test_other_gpu_frames_decode_in_software_to_crop(self, hw: HwAccel, scale: str):
+        cmd = _cropped(hw=hw, max_resolution="720p")
+        assert "-hwaccel" not in cmd
+        assert _vf(cmd).startswith("fps=source_fps,crop=1920:800:0:140,")
+        assert _vf(cmd).endswith(scale)
+        assert cmd[cmd.index("-filter:v") + 1] == _detect("", cumulative=True)[3]
+
+
+class TestCropUpscale:
+    def test_a_1080p_letterboxed_film_is_not_upscaled(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ):
+        """Its 1920-wide picture already fills a 1080p frame."""
+        _enable_sr(monkeypatch, tmp_path)
+        assert "dnn_processing" not in _vf(_cropped(hw="nvenc+software"))
+
+    def test_an_upscaled_picture_fits_the_resolution_s_frame(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ):
+        engine = _enable_sr(monkeypatch, tmp_path)
+        cmd = _cropped(_letterboxed(width=1280, height=720), hw="nvenc+software")
+        # The 1280x536 picture pads into the 1280x720 engine and is cut out again.
+        assert _vf(cmd) == (
+            "fps=source_fps,crop=1280:536:0:92,scale=1280:536,pad=1280:720:0:92,format=rgb24,"
+            f"hwupload,dnn_processing=dnn_backend=tensorrt:model={engine},"
+            "crop=2560:1072:0:184,scale_cuda=w=1920:h=804"
+        )
+
+    def test_a_4_3_frame_upscales_without_pillars(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ):
+        """The 16:9 engine's padding is cut away; the player has no bars to hide."""
+        engine = _enable_sr(monkeypatch, tmp_path)
+        media = _letterboxed(crop=None, video_codec="h264", width=960, height=720)
+        cmd = _cropped(media, hw="nvenc+software", crop=None)
+        assert _vf(cmd) == (
+            "fps=source_fps,scale=960:720,pad=1280:720:160:0,format=rgb24,"
+            f"hwupload,dnn_processing=dnn_backend=tensorrt:model={engine},"
+            "crop=1920:1440:320:0,scale_cuda=w=1440:h=1080"
+        )
+
+    def test_a_16_9_frame_keeps_the_engine_s_own_frame(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ):
+        _enable_sr(monkeypatch, tmp_path)
+        media = _letterboxed(crop=None, video_codec="h264", width=1280, height=720)
+        assert _vf(_cropped(media, hw="nvenc+software", crop=None)).endswith(
+            "scale_cuda=w=-2:h=1080",
+        )
+
+
+def _detect(frames: str, *, cumulative: bool, is_10bit: bool = False) -> list[str]:
+    return detection_args(
+        "/out/stream.cropdetect.txt",
+        frames,
+        is_10bit=is_10bit,
+        cumulative=cumulative,
+    )
+
+
+class TestDetection:
+    @pytest.mark.parametrize("is_vod", [True, False])
+    def test_re_encodes_detect_bars_in_an_output_before_the_main_one(self, is_vod: bool):
+        cmd = _cropped(_letterboxed(crop=None), crop=None, is_vod=is_vod)
+        detect = _detect("", cumulative=is_vod)
         start = cmd.index("-filter:v") - 2
         assert cmd[start : start + len(detect) + 2] == [*detect, "-map", "0:v:0"]
 
-    def test_stream_copies_detect_nothing(self):
+    def test_detections_sit_beside_the_playlist(self):
         cmd = build_hls_ffmpeg_cmd(
             "input",
             "software",
             "/out",
             True,
-            media_info=media_info(),
             input_args=(),
+            playlist="up.m3u8",
+        )
+        assert "file=\\'/out/up.cropdetect.txt\\'" in cmd[cmd.index("-filter:v") + 1]
+        assert cmd[-1] == "/out/up.m3u8"
+
+    def test_a_command_may_skip_detection(self):
+        cmd = build_hls_ffmpeg_cmd(
+            "input",
+            "software",
+            "/out",
+            True,
+            input_args=(),
+            detect_bars=False,
         )
         assert "-filter:v" not in cmd
+
+    def test_stream_copies_detect_nothing(self):
+        assert "-filter:v" not in _cropped(media_info(), crop=None)
 
     @pytest.mark.parametrize(
         ("hw", "codec", "frames"),
@@ -2334,140 +2530,73 @@ class TestLetterbox:
     ):
         _gpu(fake_run)
         media = _letterboxed(crop=None, video_codec=codec, interlaced=True, is_10bit=True)
-        cmd = build_hls_ffmpeg_cmd("input", hw, "/out", True, media_info=media, input_args=())
-        assert cmd[cmd.index("-filter:v") + 1] == detection_args("/out", frames, is_10bit=True)[3]
+        cmd = _cropped(media, hw=hw, crop=None)
+        assert cmd[cmd.index("-filter:v") + 1] == _detect(frames, cumulative=True, is_10bit=True)[3]
 
-    def test_software_frames_crop_before_any_filter(self):
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            "software",
-            "/out",
-            True,
-            media_info=_letterboxed(),
-            input_args=(),
+
+class TestCopyDetection:
+    def test_nvdec_decodes_a_copied_stream_for_detection(self, fake_run: FakeRun):
+        """Measured: 4% of a core for 1080p on NVDEC, against 36% decoding in software."""
+        _gpu(fake_run)
+        inputs, outputs = copy_detection_args(
+            "nvenc+software",
+            media_info(),
+            "/s/low.cropdetect.txt",
         )
-        assert cmd[cmd.index("-vf") + 1] == (
-            "fps=source_fps,crop=1920:800:0:140,scale=-2:min(ih\\,1080),format=yuv420p"
+        assert inputs == ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        assert outputs == detection_args(
+            "/s/low.cropdetect.txt",
+            "cuda",
+            is_10bit=False,
+            cumulative=False,
         )
 
     @pytest.mark.parametrize(
-        ("resolution", "size"),
-        [("720p", "1728:720"), ("1080p", "1920:800"), ("original", "1920:800")],
+        ("hw", "codec"),
+        [
+            ("software", "h264"),
+            ("vaapi", "h264"),
+            ("nvenc+software", "vp9"),
+            ("nvenc+software", ""),
+        ],
     )
-    def test_cuda_frames_crop_at_an_explicit_size(
+    def test_without_a_hardware_decoder_a_copy_detects_nothing(
         self,
         fake_run: FakeRun,
-        resolution: str,
-        size: str,
+        hw: HwAccel,
+        codec: str,
     ):
         _gpu(fake_run)
-        media = _letterboxed(video_codec="h264", interlaced=True)
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            "nvenc+software",
-            "/out",
-            True,
-            media_info=media,
-            max_resolution=resolution,
-            input_args=(),
-        )
-        assert "-hwaccel" in cmd
-        # scale_cuda sizes from the uncropped frame, so -2 would squash the picture.
-        assert cmd[cmd.index("-vf") + 1] == (
-            f"fps=source_fps,yadif_cuda=0:-1:1,crop=1920:800:0:140,scale_cuda={size}:format=nv12"
-        )
+        source = media_info(video_codec=codec) if codec else None
+        assert copy_detection_args(hw, source, "/s/x.txt") == ([], [])
 
-    @pytest.mark.parametrize("hw", ["vaapi", "qsv", "nvenc+vaapi", "amf+vaapi"])
-    def test_other_gpu_frames_decode_in_software_to_crop(self, hw: HwAccel):
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            hw,
-            "/out",
-            True,
-            media_info=_letterboxed(),
-            input_args=(),
-        )
-        assert "-hwaccel" not in cmd
-        assert cmd[cmd.index("-vf") + 1].startswith("fps=source_fps,crop=1920:800:0:140,")
-        assert cmd[cmd.index("-filter:v") + 1] == detection_args("/out", "", is_10bit=False)[3]
 
-    def test_upscaling_crops_the_padding_it_adds(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ):
-        engine = _enable_sr(monkeypatch, tmp_path)
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            "nvenc+software",
-            "/out",
-            True,
-            media_info=_letterboxed(),
-            input_args=(),
-        )
-        vf = cmd[cmd.index("-vf") + 1]
-        # The 800-line picture upscales; the 16:9 engine pads it to 1280x533 in 1280x720.
-        assert vf.startswith("fps=source_fps,crop=1920:800:0:140,scale=1280:720:")
-        assert vf.endswith(f"model={engine},crop=2560:1066:0:186,scale_cuda=w=2592:h=1080")
-
-    def test_a_picture_already_past_the_target_is_not_upscaled(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ):
-        _enable_sr(monkeypatch, tmp_path)
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            "nvenc+software",
-            "/out",
-            True,
-            media_info=_letterboxed(),
-            max_resolution="720p",
-            input_args=(),
-        )
-        # The picture's 800 lines, not its 140-line top bar, meet the 720p target.
-        assert "dnn_processing" not in cmd[cmd.index("-vf") + 1]
-
-    @pytest.mark.parametrize(("resolution", "cropped"), [("720p", True), ("1080p", False)])
-    def test_a_copyable_source_is_cropped_only_when_re_encoded(
-        self,
-        resolution: str,
-        cropped: bool,
-    ):
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            "software",
-            "/out",
-            True,
-            media_info=_letterboxed(video_codec="h264"),
-            max_resolution=resolution,
-            input_args=(),
-        )
-        assert ("-vf" in cmd and "crop=" in cmd[cmd.index("-vf") + 1]) is cropped
-
-    @pytest.mark.parametrize("allow_upscale", [True, False])
-    def test_an_upscaled_source_is_re_encoded_and_cropped(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-        allow_upscale: bool,
-    ):
-        _enable_sr(monkeypatch, tmp_path)
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            "nvenc+software",
-            "/out",
-            True,
-            media_info=_letterboxed(video_codec="h264"),
-            allow_upscale=allow_upscale,
-            input_args=(),
-        )
-        vf = cmd[cmd.index("-vf") + 1] if "-vf" in cmd else ""
-        assert vf.startswith("fps=source_fps,crop=1920:800:0:140,") is allow_upscale
+def _probed_size(path: Path) -> list[str]:
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.split()
 
 
 @pytest.mark.cli_ffmpeg
-def test_letterboxed_source_encodes_without_its_bars(tmp_path: Path):
+@pytest.mark.parametrize(("max_resolution", "size"), [("1080p", "1920,800"), ("720p", "1280,534")])
+def test_letterboxed_source_encodes_without_its_bars(
+    tmp_path: Path,
+    max_resolution: str,
+    size: str,
+):
     source = tmp_path / "bars.mp4"
     subprocess.run(
         [
@@ -2498,26 +2627,13 @@ def test_letterboxed_source_encodes_without_its_bars(tmp_path: Path):
         str(tmp_path),
         True,
         media_info=_letterboxed(),
+        max_resolution=max_resolution,
         input_args=(),
+        crop=SCOPE,
     )
     subprocess.run(cmd, check=True)
-    size = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=width,height",
-            "-of",
-            "csv=p=0",
-            str(tmp_path / "seg000.ts"),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert size.stdout.split() == ["1920,800"]
-    assert (tmp_path / DETECTION_FILE).exists()
+    assert _probed_size(tmp_path / "seg000.ts") == [size]
+    assert (tmp_path / detection_file("stream.m3u8")).exists()
 
 
 if __name__ == "__main__":

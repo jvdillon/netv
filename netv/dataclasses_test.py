@@ -70,7 +70,6 @@ from netv.xtream import XtreamClient
                 user_agent=None,
                 hw="software",
                 resolution="1080p",
-                quality="high",
                 deinterlace=False,
                 bandwidth_saver=False,
                 audio_passthrough=False,
