@@ -11,7 +11,9 @@ const VIRTUAL_GUIDE_DEFAULTS = {
   SECTION_HEIGHT_MOBILE: 24,
   BUFFER_SIZE: 50, // Rows to load above/below viewport
   MAX_CACHE_SIZE: 500, // Evict cache beyond this
-  MAX_RETRIES: 3, // Retry failed fetches this many times
+  FETCH_TIMEOUT_MS: 10000, // Abandon a row request that has not answered
+  RETRY_STEP_MS: 1000, // Each failure of a range waits this much longer
+  MAX_RETRY_DELAY_MS: 10000, // Longest wait between retries
   MOBILE_BREAKPOINT: 512, // Width below which is considered mobile
   SCROLL_DIRECTION_THRESHOLD: 5, // Min scroll delta to register direction
   RENDER_DEBOUNCE_MS: 16, // ~60fps for smooth visual update
@@ -100,9 +102,7 @@ class VirtualGuide {
 
     // State
     this.cache = new Map(); // row index -> row data
-    this.failedRanges = new Map(); // range key -> retry count
-    this.maxRetries = D.MAX_RETRIES;
-    this.needsRecheck = false;
+    this.failedRanges = new Map(); // range key -> consecutive failures
     this.renderedRange = { start: 0, end: 0 };
     this.pendingFocus = null; // { row, col } a key asked for before its row arrived
     this.pendingFetch = null;
@@ -441,7 +441,6 @@ class VirtualGuide {
         if (overlaps) {
           // Pending fetch will give us some useful data, let it finish
           // The recheck timeout will catch any remaining gaps
-          this.needsRecheck = true;
           return false;
         }
       }
@@ -463,8 +462,15 @@ class VirtualGuide {
     const controller = new AbortController();
     this.pendingFetch = controller;
     this.pendingFetchRange = { start: overallStart, end: overallEnd };
-    // Clear needsRecheck since we're now fetching what we need
-    this.needsRecheck = false;
+    const D = VIRTUAL_GUIDE_DEFAULTS;
+    const rangeKey = `${overallStart}-${overallEnd}`;
+    // Until it settles, this request blocks every overlapping one; a dropped
+    // connection (e.g. the server restarting) would otherwise never settle.
+    let failed = false;
+    const timeout = setTimeout(() => {
+      failed = true;
+      controller.abort();
+    }, D.FETCH_TIMEOUT_MS);
 
     try {
       const params = new URLSearchParams({
@@ -491,46 +497,34 @@ class VirtualGuide {
         this.cache.set(row.index, row);
       }
 
-      // Clear any failure tracking for this range
-      const rangeKey = `${overallStart}-${overallEnd}`;
       this.failedRanges.delete(rangeKey);
 
       // Evict old cache entries to prevent memory growth
       this.pruneCache();
     } catch (e) {
-      if (e.name !== "AbortError") {
+      // An abort by a newer request is not a failure; a timeout is.
+      if (e.name !== "AbortError" || failed) {
+        failed = true;
         console.error("Failed to fetch guide rows:", e);
-
-        // Track failed range for retry
-        const rangeKey = `${overallStart}-${overallEnd}`;
-        const retryCount = (this.failedRanges.get(rangeKey) || 0) + 1;
-
-        if (retryCount < this.maxRetries) {
-          this.failedRanges.set(rangeKey, retryCount);
-          // Schedule retry after delay
-          setTimeout(() => {
-            this.failedRanges.delete(rangeKey);
-            this.updateVisibleRange();
-          }, 1000 * retryCount); // Exponential backoff: 1s, 2s, 3s
-        } else {
-          // Max retries reached - clear tracking
-          this.failedRanges.delete(rangeKey);
-          console.error(
-            `Failed to fetch rows ${overallStart}-${overallEnd} after ${this.maxRetries} retries`,
-          );
-        }
       }
     } finally {
+      clearTimeout(timeout);
       if (this.pendingFetch === controller) {
         this.pendingFetch = null;
         this.pendingFetchRange = null;
 
-        // Always recheck after fetch completes to catch any gaps
-        // Use a small delay to batch multiple rapid rechecks
+        // Recheck to catch any gaps: soon after success, and after a growing
+        // pause while the range keeps failing, without ever giving up on it.
+        let delay = 50;
+        if (failed) {
+          const failures = (this.failedRanges.get(rangeKey) || 0) + 1;
+          this.failedRanges.set(rangeKey, failures);
+          delay = Math.min(D.RETRY_STEP_MS * failures, D.MAX_RETRY_DELAY_MS);
+        }
         clearTimeout(this.recheckTimeout);
         this.recheckTimeout = setTimeout(() => {
           this.updateVisibleRange();
-        }, 50);
+        }, delay);
       }
     }
 

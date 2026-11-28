@@ -73,6 +73,100 @@ function guideWithFocus(focused) {
   return { guide, calls };
 }
 
+// A guide whose row requests go to fetchRows, with timers it runs by hand.
+function guideFetching(fetchRows) {
+  const timers = [];
+  const context = createContext({
+    window: {},
+    console: { error: () => {} },
+    URLSearchParams,
+    AbortController,
+    fetch: fetchRows,
+    setTimeout: (fn, ms) => {
+      const timer = { fn, ms };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout: (timer) => {
+      const i = timers.indexOf(timer);
+      if (i >= 0) timers.splice(i, 1);
+    },
+  });
+  runInContext(
+    readFileSync(join(__dirname, "../../netv/static/js/virtual-guide.js"), "utf8"),
+    context,
+  );
+  const guide = runInContext("Object.create(VirtualGuide.prototype)", context);
+  Object.assign(guide, {
+    cache: new Map(),
+    failedRanges: new Map(),
+    pendingFetch: null,
+    pendingFetchRange: null,
+    recheckTimeout: null,
+    offset: 0,
+    cats: "",
+    renderedRange: { start: 0, end: 0 },
+    maxCacheSize: 500,
+    bufferSize: 50,
+  });
+  return { guide, timers };
+}
+
+test("virtual guide abandons a row request that never answers and asks again", async () => {
+  const { guide, timers } = guideFetching(
+    (_, { signal }) =>
+      new Promise((_, reject) =>
+        signal.addEventListener("abort", () =>
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+        ),
+      ),
+  );
+  const fetching = guide.fetchMissingRanges([{ start: 0, end: 5 }]);
+  assert.deepEqual(
+    timers.map((t) => t.ms),
+    [10000],
+  );
+  timers.shift().fn();
+  await fetching;
+  assert.equal(guide.pendingFetch, null);
+  // The rows are asked for again after a pause, not left as placeholders.
+  assert.deepEqual(
+    timers.map((t) => t.ms),
+    [1000],
+  );
+  let rechecks = 0;
+  guide.updateVisibleRange = () => rechecks++;
+  timers.shift().fn();
+  assert.equal(rechecks, 1);
+});
+
+test("virtual guide retries failing rows with growing pauses until they arrive", async () => {
+  let ok = false;
+  const { guide, timers } = guideFetching(async () =>
+    ok ? { ok: true, json: async () => ({ rows: [] }) } : { ok: false, status: 503 },
+  );
+  const pauses = [];
+  for (let i = 0; i < 12; i++) {
+    await guide.fetchMissingRanges([{ start: 0, end: 5 }]);
+    pauses.push(timers.map((t) => t.ms));
+    timers.length = 0;
+  }
+  // One retry each time, never abandoned while the server is down.
+  assert.deepEqual(
+    pauses,
+    [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 10000, 10000].map(
+      (ms) => [ms],
+    ),
+  );
+  ok = true;
+  await guide.fetchMissingRanges([{ start: 0, end: 5 }]);
+  assert.deepEqual(
+    timers.map((t) => t.ms),
+    [50],
+  );
+  assert.equal(guide.failedRanges.size, 0);
+});
+
 test("virtual guide keeps keyboard focus when it re-renders its rows", () => {
   const { guide, calls } = guideWithFocus({
     dataset: { nav: "epg", row: "5", col: "2" },
