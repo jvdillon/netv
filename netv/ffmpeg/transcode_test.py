@@ -6954,6 +6954,7 @@ async def test_a_cut_channel_re_encodes_whenever_its_picture_changes(
     assert session["process"] is launch.process
     assert isinstance(session.get("subscription"), Subscription)
     assert session.get("output") == "low1"
+    assert session.get("retired") == ["low"]
     assert session.get("splice_low") == served
     assert session.get("playlist_generation") == 1
     assert session.get("crop") == _SCOPE_CROP
@@ -6972,8 +6973,83 @@ async def test_a_cut_channel_re_encodes_whenever_its_picture_changes(
     assert "crop=" not in _option(env.launcher.commands[-1], "-vf")
     assert "crop" not in session
     assert "splice_point" not in session
+    assert session.get("retired") == ["low", "low1"]
     assert session.get("playlist_generation") == 2
     assert "Fast-start session live cut its picture to the whole frame" in caplog.messages
+
+
+def test_a_stopped_worker_s_segments_go_once_no_longer_served(
+    env: _Env,
+    tmp_path: pathlib.Path,
+):
+    """They are kept while the live window, rewind included, still lists them."""
+    # Without DVR the live window is 30 one-second segments.
+    cache.save_server_settings({**cache.load_server_settings(), "live_dvr_mins": 0})
+    session = _fast_session(tmp_path)
+    env.sessions["live"] = session
+    _media_playlist(tmp_path / "low.m3u8", ["low_000000.ts", "low_000001.ts"])
+    served = (tmp_path / "low.m3u8").read_text()
+    # A running upscaler's segments are not served yet, and stay.
+    _media_playlist(tmp_path / "up.m3u8", ["up_000000.ts"], start_pts=12)
+    (tmp_path / "detector.ts").write_bytes(b"x")
+    session.update(output="low1", retired=["low"], splice_low=served, splice_point=0)
+
+    def cut_worker_published(count: int) -> list[str]:
+        names = [f"low1_{i:06d}.ts" for i in range(count)]
+        _media_playlist(tmp_path / "low1.m3u8", names, start_pts=12)
+        transcode._drop_unserved_segments("live", session)
+        return sorted(p.name for p in tmp_path.glob("*.ts") if not p.name.startswith("low1"))
+
+    # The watchdog's every check drops those no longer listed.
+    _media_playlist(tmp_path / "low1.m3u8", ["low1_000000.ts"], start_pts=12)
+    (tmp_path / "low_000099.ts").write_bytes(b"x")
+    asyncio.run(transcode._check_fast_live_session("live", session))
+    assert not (tmp_path / "low_000099.ts").exists()
+    assert (tmp_path / "low_000001.ts").exists()
+    # The window holds the old worker's last segment beside 29 new ones.
+    assert cut_worker_published(29) == ["detector.ts", "low_000001.ts", "up_000000.ts"]
+    assert session.get("retired") == ["low"]
+    # Once it passes the old worker's last segment, the worker's files are gone.
+    assert cut_worker_published(30) == ["detector.ts", "up_000000.ts"]
+    assert session.get("retired") == []
+    # The playlist stays, so no later worker takes its name.
+    assert (tmp_path / "low.m3u8").exists()
+    # An ended session is left alone.
+    del env.sessions["live"]
+    session["retired"] = ["low"]
+    (tmp_path / "low_000002.ts").write_bytes(b"x")
+    transcode._drop_unserved_segments("live", session)
+    assert (tmp_path / "low_000002.ts").exists()
+
+
+def test_each_stopped_worker_is_forgotten_once_none_of_its_segments_is_served(
+    env: _Env,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    session = _fast_session(tmp_path)
+    env.sessions["live"] = session
+    # The session never stopped a worker yet.
+    _media_playlist(tmp_path / "low.m3u8", ["low_000000.ts"])
+    transcode._drop_unserved_segments("live", session)
+    assert session.get("retired") == []
+    # Two stopped workers: only the later one's segment is still listed.
+    _media_playlist(tmp_path / "low1.m3u8", ["low1_000000.ts"])
+    _media_playlist(tmp_path / "low2.m3u8", ["low2_000000.ts"], start_pts=12)
+    served = (tmp_path / "low1.m3u8").read_text()
+    session.update(output="low2", retired=["low", "low1"], splice_low=served)
+    # A segment can vanish under it, as when the session stops meanwhile.
+    real_glob = pathlib.Path.glob
+
+    def glob(self: pathlib.Path, pattern: str) -> Iterator[pathlib.Path]:
+        yield from real_glob(self, pattern)
+        yield self / pattern.replace("*", "gone")
+
+    monkeypatch.setattr(pathlib.Path, "glob", glob)
+    transcode._drop_unserved_segments("live", session)
+    assert session.get("retired") == ["low1"]
+    assert not (tmp_path / "low_000000.ts").exists()
+    assert (tmp_path / "low1_000000.ts").exists()
 
 
 @pytest.mark.asyncio

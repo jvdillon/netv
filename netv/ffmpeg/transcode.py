@@ -310,6 +310,8 @@ class FastLiveSession(TranscodeSession):
     # The playlist the current worker writes, without ".m3u8": each worker switched
     # to, for AI Upscale or a new picture shape, writes its own. "low" until then.
     output: NotRequired[str]
+    # Playlists of stopped workers whose segments the live window may still list.
+    retired: NotRequired[list[str]]
     # The live playlist as served at the last switch, which the new worker continues.
     splice_low: NotRequired[str]
     # The new worker's media sequence number that continues it, once known.
@@ -1634,12 +1636,18 @@ def live_playlist(session_id: str) -> str | None:
         session = _transcode_sessions.get(session_id)
         if session is None or not _is_fast_live(session):
             return None
-        directory, name = session["dir"], playlist_file(session)
-        low, point = session.get("splice_low"), session.get("splice_point")
     try:
-        content = (pathlib.Path(directory) / name).read_text()
+        return _served_playlist(session)
     except OSError:
         return None
+
+
+def _served_playlist(session: FastLiveSession) -> str:
+    """The live playlist of ``session``; OSError until its worker wrote one."""
+    with _transcode_lock:
+        directory, name = session["dir"], playlist_file(session)
+        low, point = session.get("splice_low"), session.get("splice_point")
+    content = (pathlib.Path(directory) / name).read_text()
     if low is None:
         return content
     if point is None:
@@ -1648,6 +1656,27 @@ def live_playlist(session_id: str) -> str | None:
             with _transcode_lock:
                 session["splice_point"] = point
     return splice_playlists(low, content, point, list_size=get_live_hls_list_size(1.0))
+
+
+# A stopped worker's ffmpeg no longer deletes its own; its playlist is kept so no later
+# worker reuses its name.
+def _drop_unserved_segments(session_id: str, session: FastLiveSession) -> None:
+    """Delete stopped workers' segments the live window, rewind included, no longer lists."""
+    served = live_playlist(session_id)
+    if served is None:
+        return
+    listed = set(served.splitlines())
+    still: list[str] = []
+    for name in session.get("retired", []):
+        segments = list(pathlib.Path(session["dir"]).glob(f"{name}_*.ts"))
+        for segment in segments:
+            if segment.name not in listed:
+                # Gone already when the session stopped meanwhile.
+                segment.unlink(missing_ok=True)
+        if any(segment.name in listed for segment in segments):
+            still.append(name)
+    with _transcode_lock:
+        session["retired"] = still
 
 
 def _require_current(session_id: str, session: TranscodeSession) -> None:
@@ -2888,6 +2917,7 @@ def _log_watchdog_delay(
 async def _check_fast_live_session(session_id: str, session: TranscodeSession) -> None:
     if not _is_fast_live(session):
         raise KeyError("live_recovery")
+    await asyncio.to_thread(_drop_unserved_segments, session_id, session)
     recovery = session["live_recovery"]
     now = time.monotonic()
 
@@ -3547,7 +3577,7 @@ async def _switch_worker(
             return False
         # Snapshot what clients are served before stopping the old worker: a stopped
         # worker flushes a short last segment, and published sequence numbers stay fixed.
-        served = live_playlist(session_id)
+        served = _served_playlist(session)
         with _transcode_lock:
             _require_current(session_id, session)
             old_process, old_subscription = session["process"], session.get("subscription")
@@ -3555,8 +3585,9 @@ async def _switch_worker(
                 process=process,
                 subscription=subscription,
                 rendition=rendition,
+                retired=[*session.get("retired", []), session.get("output", "low")],
                 output=output,
-                splice_low=served or "",
+                splice_low=served,
                 playlist_generation=session.get("playlist_generation", 0) + 1,
             )
             session.pop("splice_point", None)
