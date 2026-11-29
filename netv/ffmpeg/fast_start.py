@@ -1,6 +1,7 @@
 """Live fast start: one worker per session, fed by the relay over stdin."""
 
 from datetime import datetime, timezone
+from typing import Final
 from urllib import parse
 
 import math
@@ -13,14 +14,17 @@ from netv.cache import HwAccel
 from netv.ffmpeg.commands import (
     PASSTHROUGH_AUDIO_CODECS,
     build_hls_ffmpeg_cmd,
-    copy_detection_args,
     get_live_hls_list_size,
     http_reconnect_args,
     limit_live_video_bitrate,
     live_video_bitrates,
 )
-from netv.ffmpeg.letterbox import detection_file
+from netv.ffmpeg.letterbox import detection_args, detection_file
 from netv.ffmpeg.probe import MediaInfo
+
+
+# Every rendition of a live session scales the same frame, so one detector serves all.
+LIVE_DETECTIONS: Final = detection_file("source.m3u8")
 
 
 def live_buffer_durations(
@@ -228,33 +232,50 @@ def recorder_command(
     return cmd
 
 
-def remux_command(
-    directory: str,
-    hw: HwAccel,
-    source: MediaInfo | None,
-    *,
-    restarting: bool = False,
-) -> list[str]:
+def detector_command(directory: str) -> list[str]:
+    """Sample the relay's keyframes for black bars, beside the session's worker.
+
+    A detection output inside the GPU encoder stalled it. Decoding only keyframes
+    in software costs 0.5% of a core for 1080i MPEG-2, against 8.5% for every frame.
+
+    Args:
+        directory: Session directory receiving LIVE_DETECTIONS.
+
+    Returns:
+        cmd: FFmpeg arguments reading the relay from stdin.
+    """
+    return [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-skip_frame",
+        "nokey",
+        "-f",
+        "mpegts",
+        "-i",
+        "pipe:0",
+        *detection_args(
+            f"{directory}/{LIVE_DETECTIONS}",
+            "",
+            cumulative=False,  # pragma: no mutate[truthiness]
+        ),
+    ]
+
+
+def remux_command(directory: str, *, restarting: bool = False) -> list[str]:
     """Stream-copy the relay into the DVR-length rendition.
 
     Takes the encoder's place when the source already plays everywhere: same
-    input, output names, segment length, and source timeline. Only bar detection
-    decodes, and only where a hardware decoder makes that cheap.
+    input, output names, segment length, and source timeline, without decoding.
 
     Args:
         directory: Session directory receiving low.m3u8.
-        hw: Encoder and decode-fallback selection.
-        source: Probed source facts, or None when unknown.
         restarting: Resume an existing rendition after a worker restart.
 
     Returns:
         cmd: FFmpeg arguments.
     """
-    decoder, detection = copy_detection_args(
-        hw,
-        source,
-        f"{directory}/{detection_file('low.m3u8')}",
-    )
     return [
         "ffmpeg",
         "-copyts",
@@ -265,12 +286,10 @@ def remux_command(
         # header is written, so the window must reach audio muxed ~0.7 s late.
         "-analyzeduration",
         "800000",
-        *decoder,
         "-f",
         "mpegts",
         "-i",
         "pipe:0",
-        *detection,
         "-map",
         "0:v:0",
         "-map",

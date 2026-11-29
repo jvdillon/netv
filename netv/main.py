@@ -2158,7 +2158,7 @@ async def transcode_crop(
     user: Annotated[TokenClaims, Depends(require_auth)],
 ):
     """Get the picture area of the session's frames, so the player can hide black bars."""
-    crop = await asyncio.to_thread(transcode.crop_view, session_id, user["sub"])
+    crop = await transcode.picture_crop(session_id, user["sub"])
     return {"crop": None if crop is None else crop.to_cache()}
 
 

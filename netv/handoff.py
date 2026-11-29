@@ -15,14 +15,15 @@ from typing import Any, Protocol
 
 import json
 import logging
+import math
 import pathlib
 import shutil
 import threading
 import time
 import uuid
 
-from netv.ffmpeg import commands
-from netv.util import atomic_write_json
+from netv.ffmpeg import commands, probe
+from netv.util import atomic_write_json, atomic_write_text
 
 
 log = logging.getLogger(__name__)
@@ -97,17 +98,33 @@ def load(users_dir: pathlib.Path) -> None:
         users_dir: Directory containing each user's persisted handoff.
     """
     global _users_dir
+    loaded: dict[str, dict[str, Any]] = {}
+    dropped: list[str] = []
+    for path in sorted(users_dir.glob("*/handoff.json")):
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or not record.get("id"):
+            continue
+        record["recording_live"] = False
+        recording_id = record.get("recording_id")
+        if recording_id and not _ensure_playlist(recording_id):
+            # Resuming it would load nothing; the channel plays live instead.
+            log.warning(
+                "Dropped the handoff for %s: recording %s has nothing to play",
+                path.parent.name,
+                recording_id,
+            )
+            dropped.append(path.parent.name)
+            continue
+        loaded[path.parent.name] = record
     with _lock:
         _users_dir = users_dir
         _records.clear()
-        for path in users_dir.glob("*/handoff.json"):
-            try:
-                record = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue
-            if isinstance(record, dict) and record.get("id"):
-                record["recording_live"] = False
-                _records[path.parent.name] = record
+        _records.update(loaded)
+        for username in dropped:
+            _save(username)
 
 
 # ===========================================================================
@@ -447,3 +464,41 @@ def _hand_off(
         _save(username)
     log.info("Handoff for %s: %s at %.0f (%s)", username, channel.name, position, record["mode"])
     return dict(record)
+
+
+# A recorder stopped with the server has left an empty playlist beside playable
+# segments.
+def _ensure_playlist(recording_id: str) -> bool:
+    """Rebuild a stopped recording's playlist from its segments when it lost it."""
+    directory = recording_dir(recording_id)
+    playlist = directory / "stream.m3u8"
+    try:
+        if "#EXTINF" in playlist.read_text():
+            return True
+    except OSError:
+        pass
+    segments = [
+        (seg.name, seconds)
+        for seg in sorted(directory.glob(f"{commands.SEG_PREFIX}*.ts"))
+        if (seconds := probe.segment_duration(str(seg))) > 0
+    ]
+    if not segments:
+        return False
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        f"#EXT-X-TARGETDURATION:{math.ceil(max(seconds for _, seconds in segments))}",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:EVENT",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+    ]
+    for name, seconds in segments:
+        lines += [f"#EXTINF:{seconds:.6f},", name]
+    lines.append("#EXT-X-ENDLIST")
+    atomic_write_text(playlist, "\n".join(lines) + "\n")
+    log.warning(
+        "Rebuilt the playlist of recording %s from %d segments",
+        recording_id,
+        len(segments),
+    )
+    return True

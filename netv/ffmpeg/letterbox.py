@@ -118,8 +118,8 @@ def detection_args(
     path: str,
     hw_frames: str,
     *,
-    is_10bit: bool,
     cumulative: bool,
+    is_10bit: bool = False,
 ) -> list[str]:
     """An extra ffmpeg output sampling decoded frames for black bars.
 

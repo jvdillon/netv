@@ -130,16 +130,25 @@ def test_atomic_write_json_replaces_file_and_preserves_permissions(tmp_path: pat
 
     util.atomic_write_json(path, {"new": True})
 
-    assert json.loads(path.read_text()) == {"new": True}
+    assert path.read_text() == '{\n  "new": true\n}'
     assert path.stat().st_mode & 0o777 == 0o640
     assert list(tmp_path.iterdir()) == [path]
 
 
-def test_atomic_write_json_removes_temp_file_on_failure(tmp_path: pathlib.Path):
+def test_atomic_write_json_writes_nothing_for_unserializable_values(tmp_path: pathlib.Path):
     path = tmp_path / "settings.json"
     with pytest.raises(TypeError):
         util.atomic_write_json(path, {"bad": object()})
     assert list(tmp_path.iterdir()) == []
+
+
+def test_atomic_write_text_removes_temp_file_on_failure(tmp_path: pathlib.Path):
+    path = tmp_path / "stream.m3u8"
+    path.mkdir()  # A directory cannot be replaced by a file.
+    with pytest.raises(IsADirectoryError):
+        util.atomic_write_text(path, "#EXTM3U\n")
+    assert list(tmp_path.iterdir()) == [path]
+    assert list(path.iterdir()) == []
 
 
 class TestJsonObjects:

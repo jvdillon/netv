@@ -743,6 +743,39 @@ def test_probe_segment_without_readable_video_returns_none(fake_run: FakeRun, ou
     assert probe_segment("input_0.ts") is None
 
 
+def test_segment_duration_reads_the_container_duration(fake_run: FakeRun):
+    fake_run.program("ffprobe", Program(stdout="4.016000\n"))
+    assert probe.segment_duration("seg001.ts") == 4.016
+    assert fake_run.calls == [
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            "seg001.ts",
+        ],
+    ]
+    assert fake_run.options == [
+        {"capture_output": True, "text": True, "timeout": 5, "check": False},
+    ]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [Program(stdout="N/A\n"), Program(stdout="", returncode=1)],
+)
+def test_segment_duration_of_an_unreadable_segment_is_zero(fake_run: FakeRun, outcome: Program):
+    fake_run.program("ffprobe", outcome)
+    assert probe.segment_duration("seg001.ts") == 0.0
+
+
+def test_segment_duration_without_ffprobe_is_zero(fake_run: FakeRun):
+    assert probe.segment_duration("seg001.ts") == 0.0
+
+
 @pytest.mark.parametrize(
     "side_data_type, expected",
     [

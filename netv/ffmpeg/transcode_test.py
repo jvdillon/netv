@@ -292,6 +292,7 @@ def _plan(
     hw: cache.HwAccel = "software",
     deinterlace: bool = False,
     source_id: str = "",
+    dvr: bool = False,
 ) -> transcode._FastLivePlan:
     return transcode._FastLivePlan(
         source_url=source_url,
@@ -302,7 +303,7 @@ def _plan(
         deinterlace=deinterlace,
         bandwidth_saver=False,
         audio_passthrough=False,
-        dvr=False,
+        dvr=dvr,
     )
 
 
@@ -367,6 +368,53 @@ def test_without_a_probe_the_source_setting_decides_deinterlacing(
     assert ("yadif" in cmd[cmd.index("-vf") + 1]) == fallback
 
 
+@pytest.mark.parametrize("restarting", [False, True])
+def test_each_worker_role_gets_its_command(
+    env: _Env,
+    tmp_path: pathlib.Path,
+    restarting: bool,
+):
+    del env
+    directory = str(tmp_path)
+    copyable = MediaInfo(
+        video_codec="h264",
+        audio_codec="aac",
+        pix_fmt="yuv420p",
+        height=1080,
+        audio_sample_rate=48_000,
+    )
+    assert _plan(dvr=True).worker(directory, copyable, restarting=restarting) == (
+        fast_start.remux_command(directory, restarting=restarting),
+        "remux",
+    )
+
+    def encoder(*, rendition: transcode.Rendition, grid_offset: float) -> list[str]:
+        return fast_start.encoder_command(
+            directory,
+            "software",
+            "1080p",
+            False,
+            allow_upscale=rendition == "up",
+            source=copyable,
+            restarting=restarting,
+            rendition=rendition,
+            grid_offset=grid_offset,
+        )
+
+    assert _plan().worker(directory, copyable, restarting=restarting) == (
+        encoder(rendition="low", grid_offset=0.0),
+        "encoder",
+    )
+    up = _plan().worker(
+        directory,
+        copyable,
+        restarting=restarting,
+        rendition="up",
+        grid_offset=0.25,
+    )
+    assert up == (encoder(rendition="up", grid_offset=0.25), "upscale")
+
+
 def _fast_session(
     directory: pathlib.Path,
     process: transcode.ManagedProcess | None = None,
@@ -382,6 +430,7 @@ def _fast_session(
         started=_NOW,
         last_access=_NOW,
         url="http://live",
+        is_vod=False,
         viewers={},
         viewer_joined=asyncio.Event(),
         live_recovery=live_recovery or LiveRecoveryPolicy(),
@@ -5167,6 +5216,24 @@ async def test_launch_ffmpeg_terminates_a_process_launched_after_cancellation(en
 
 
 @pytest.mark.asyncio
+async def test_a_bar_detector_s_exit_is_logged(
+    env: _Env,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: pathlib.Path,
+):
+    """The session plays on without it, so only the log shows cropping stopped."""
+    session = _fast_health_session(tmp_path, bandwidth_saver=False)
+    detector = FakeProcess(exit_code=0)
+    session["detector"] = _proc(detector)
+    env.sessions["live"] = session
+    with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
+        await transcode._monitor_fast_process(_proc(detector), "bar detector", "live")
+        # A replaced detector exits quietly.
+        await transcode._monitor_fast_process(_proc(FakeProcess(exit_code=0)), "detector", "live")
+    assert caplog.messages == ["Fast-start bar detector exited for live (code 0): no stderr"]
+
+
+@pytest.mark.asyncio
 async def test_monitor_fast_process(
     env: _Env,
     caplog: pytest.LogCaptureFixture,
@@ -5978,7 +6045,7 @@ def test_stopping_live_records_no_bars(env: _Env, tmp_path: pathlib.Path):
 def test_live_players_follow_the_channel_s_bars(env: _Env, tmp_path: pathlib.Path):
     """An ad's full frame passes; the show's bars hide again half a minute later."""
     env.sessions["live"] = _fast_health_session(tmp_path, bandwidth_saver=False)
-    path = tmp_path / detection_file("low.m3u8")
+    path = tmp_path / fast_start.LIVE_DETECTIONS
     path.write_text(scope_blocks(0, 3))
     assert transcode.crop_view("live", "u") is None
     path.write_text(scope_blocks(0, 4))
@@ -5986,14 +6053,111 @@ def test_live_players_follow_the_channel_s_bars(env: _Env, tmp_path: pathlib.Pat
     full = "".join(block(frame, 0, 999, 0, 999) for frame in range(5, 15))
     path.write_text(scope_blocks(0, 4) + full)
     assert transcode.crop_view("live", "u") == CropBox()
+    # The ad still counts while it is within the last half minute.
+    path.write_text(scope_blocks(0, 4) + full + scope_blocks(15, 20))
+    assert transcode.crop_view("live", "u") == CropBox()
     path.write_text(scope_blocks(0, 4) + full + scope_blocks(15, 44))
     assert transcode.crop_view("live", "u") == SCOPE
 
 
-def test_a_live_player_reads_the_rendition_it_is_served(env: _Env, tmp_path: pathlib.Path):
+@pytest.mark.asyncio
+async def test_a_live_player_s_first_crop_request_starts_the_bar_detector(
+    env: _Env,
+    tmp_path: pathlib.Path,
+):
+    """Detection runs only for players that hide bars, in a process of its own."""
     env.sessions["live"] = _fast_health_session(tmp_path, bandwidth_saver=False)
-    _detected(tmp_path, playlist="up.m3u8")
-    assert transcode.crop_view("live", "u") is None
+    assert await transcode.picture_crop("live", "u") is None
+    (tmp_path / fast_start.LIVE_DETECTIONS).write_text(scope_blocks(0, 59))
+    assert await transcode.picture_crop("live", "u") == SCOPE
+    assert env.launcher.commands == [fast_start.detector_command(str(tmp_path))]
+    await transcode.stop_session("live", force=True)
+    assert env.launcher.processes[0].returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_an_exited_detector_is_replaced_on_the_next_request(
+    env: _Env,
+    tmp_path: pathlib.Path,
+):
+    """A reconnected relay ends its old detector's input; cropping must not freeze."""
+    env.sessions["live"] = _fast_health_session(tmp_path, bandwidth_saver=False)
+    await transcode.picture_crop("live", "u")
+    await transcode.picture_crop("live", "u")
+    assert len(env.launcher.commands) == 1
+    env.launcher.processes[0].returncode = 0
+    await transcode.picture_crop("live", "u")
+    assert env.launcher.commands == [fast_start.detector_command(str(tmp_path))] * 2
+    assert env.sessions["live"].get("detector") is env.launcher.processes[1]
+
+
+@pytest.mark.asyncio
+async def test_requests_while_a_detector_launches_start_no_other(
+    env: _Env,
+    tmp_path: pathlib.Path,
+):
+    env.sessions["live"] = _fast_health_session(tmp_path, bandwidth_saver=False)
+    overlapping: list[CropBox | None] = []
+
+    async def overlap(_: list[str]) -> None:
+        overlapping.append(await transcode.picture_crop("live", "u"))
+
+    env.launcher.on_launch = overlap
+    await transcode.picture_crop("live", "u")
+    assert overlapping == [None]
+    assert len(env.launcher.commands) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_finished_relay_gets_no_detector(env: _Env, tmp_path: pathlib.Path):
+    session = _fast_health_session(tmp_path, bandwidth_saver=False)
+    await session["relay"].start()
+    await session["relay"].close()
+    env.sessions["live"] = session
+    await transcode.picture_crop("live", "u")
+    assert env.launcher.commands == []
+
+
+@pytest.mark.asyncio
+async def test_a_detector_launched_as_its_session_stops_is_stopped(
+    env: _Env,
+    tmp_path: pathlib.Path,
+):
+    env.sessions["live"] = _fast_health_session(tmp_path, bandwidth_saver=False)
+    env.launcher.on_launch = lambda _: env.sessions.pop("live")
+    with pytest.raises(HTTPException):
+        await transcode.picture_crop("live", "u")
+    assert env.launcher.processes[0].returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_a_detector_without_stdin_is_rejected(
+    env: _Env,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    deaf = FakeProcess(exit_code=None)
+    monkeypatch.setattr(deaf, "stdin", None)
+    _relaunch(monkeypatch, [deaf])
+    env.sessions["live"] = _fast_health_session(tmp_path, bandwidth_saver=False)
+    with pytest.raises(ValueError, match=r"^Expected process\.stdin is not None\.$"):
+        await transcode.picture_crop("live", "u")
+
+
+@pytest.mark.asyncio
+async def test_a_movie_s_crop_request_starts_no_detector(env: _Env, tmp_path: pathlib.Path):
+    env.sessions["m"] = _live(tmp_path)
+    env.sessions["m"].update(username="u", is_vod=True)
+    _detected(tmp_path)
+    assert await transcode.picture_crop("m", "u") == SCOPE
+    assert env.launcher.commands == []
+
+
+def test_every_live_rendition_shows_the_source_s_bars(env: _Env, tmp_path: pathlib.Path):
+    """Renditions scale the same frame, so one detector serves both."""
+    env.sessions["live"] = _fast_health_session(tmp_path, bandwidth_saver=False)
+    (tmp_path / fast_start.LIVE_DETECTIONS).write_text(scope_blocks(0, 59))
+    assert transcode.crop_view("live", "u") == SCOPE
     env.sessions["live"]["rendition"] = "up"
     assert transcode.crop_view("live", "u") == SCOPE
 

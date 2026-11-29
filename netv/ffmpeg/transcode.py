@@ -58,8 +58,10 @@ from netv.ffmpeg.commands import (
     uses_audio_passthrough,
 )
 from netv.ffmpeg.fast_start import (
+    LIVE_DETECTIONS,
     closed_caption_master_playlist,
     dated_playlist,
+    detector_command,
     encoder_command,
     first_video_pts,
     is_hls_url,
@@ -248,7 +250,7 @@ class _FastLivePlan:
             and self.dvr
             and can_remux_live(source, self.resolution, audio_passthrough=self.audio_passthrough)
         ):
-            return remux_command(directory, self.hw, source, restarting=restarting), "remux"
+            return remux_command(directory, restarting=restarting), "remux"
         cmd = encoder_command(
             directory,
             self.hw,
@@ -284,6 +286,10 @@ class FastLiveSession(TranscodeSession):
     relay: Relay
     # Set once the source is probed and a worker launches.
     subscription: NotRequired[Subscription]
+    # Set once a player asks for the picture area: the process finding black bars.
+    detecting: NotRequired[bool]  # While one launches.
+    detector: NotRequired[asyncio.subprocess.Process]
+    detector_subscription: NotRequired[Subscription]
     master_audio_bitrate: NotRequired[int]
     # The rendition low.m3u8 serves: "up" once the AI Upscale worker caught up.
     rendition: NotRequired[Rendition]
@@ -468,10 +474,10 @@ async def stop_session(
             session.get("episode_id"),
         )
     if _is_fast_live(session):
-        subscription = session.get("subscription")
-        if subscription is not None:
-            subscription.cancel()
-            await subscription.wait_closed()
+        for subscription in (session.get("subscription"), session.get("detector_subscription")):
+            if subscription is not None:
+                subscription.cancel()
+                await subscription.wait_closed()
         # A recording reading this relay keeps it open until the recording ends.
         await session["relay"].release()
         # Later sessions from this host buffer past the bursts this one saw.
@@ -1225,6 +1231,32 @@ def get_session_progress(session_id: str, username: str) -> SessionProgress | No
     }
 
 
+async def picture_crop(session_id: str, username: str) -> CropBox | None:
+    """``crop_view``, first starting a live session's bar detector.
+
+    Args:
+        session_id: Session to inspect.
+        username: Viewer asking; another user's session is not found.
+
+    Returns:
+        crop: As ``crop_view``.
+    """
+    detect: FastLiveSession | None = None
+    if user_session(session_id, username) is not None:
+        with _transcode_lock:
+            session = _transcode_sessions.get(session_id)
+            # Set before awaiting, so overlapping requests start one detector.
+            if session is not None and _is_fast_live(session) and _needs_detector(session):
+                session["detecting"] = True
+                detect = session
+    if detect is not None:
+        try:
+            await _launch_detector(session_id, detect)
+        finally:
+            detect["detecting"] = False
+    return await asyncio.to_thread(crop_view, session_id, username)
+
+
 def crop_view(session_id: str, username: str) -> CropBox | None:
     """The part of a session's output frame that is picture, for players to show alone.
 
@@ -1244,12 +1276,11 @@ def crop_view(session_id: str, username: str) -> CropBox | None:
         raise fastapi.HTTPException(404, "Session not found")
     # A tight early box shows a little less picture until it widens; the encoder
     # cache, which cuts pixels for good, waits the full minute. A live channel's box
-    # spans its last half minute, so it follows the channel from ads to shows.
-    seen = detected_crop(
-        f"{session['dir']}/{detection_file(playlist_file(session))}",
-        min_samples=5,
-        window=0 if session.get("is_vod", False) else 30,
-    )
+    # spans its last half minute, so it follows the channel from ads to shows; a
+    # file's detections are cumulative, so its last sample already spans them all.
+    is_vod = session.get("is_vod") is True
+    detections = detection_file(playlist_file(session)) if is_vod else LIVE_DETECTIONS
+    seen = detected_crop(f"{session['dir']}/{detections}", min_samples=5, window=30)
     if seen is None:
         return None
     return seen.within(session.get("crop", CropBox()))
@@ -2622,7 +2653,10 @@ async def _monitor_fast_process(
     await process.wait()
     with _transcode_lock:
         session = _transcode_sessions.get(session_id)
-        current = session is not None and process is session.get("process")
+        current = session is not None and (
+            process is session.get("process")
+            or (_is_fast_live(session) and process is session.get("detector"))
+        )
     if current:
         log.warning(
             "Fast-start %s exited for %s (code %s): %s",
@@ -2838,7 +2872,10 @@ def _retire_session(session: TranscodeSession) -> list[ManagedProcess | None]:
     # The watchdog stops a session it cannot restart; it must finish that stop.
     if task is not None and task is not asyncio.current_task():
         task.cancel()
-    return [session.get("process")]
+    processes: list[ManagedProcess | None] = [session.get("process")]
+    if _is_fast_live(session):
+        processes.append(session.get("detector"))
+    return processes
 
 
 async def _start_or_reuse(
@@ -3228,6 +3265,29 @@ async def _launch_worker(
     return process
 
 
+async def _launch_detector(session_id: str, session: FastLiveSession) -> None:
+    """Sample the relay for black bars in a process of its own, from its last keyframe."""
+    stream = session["relay"]
+    history = stream.history()
+    replay, received = keyframe_replay(history) or history, stream.stats.bytes_received
+    process = await _launch_ffmpeg(detector_command(session["dir"]), stdin=asyncio.subprocess.PIPE)
+    if process.stdin is None:
+        raise ValueError("Expected process.stdin is not None.")
+    with _transcode_lock:
+        current = _transcode_sessions.get(session_id) is session
+        if current:
+            session["detector"] = process
+            session["detector_subscription"] = stream.subscribe(
+                process.stdin,
+                replay=_since(stream, replay, received),
+            )
+    if not current:
+        # The session stopped while the detector launched.
+        await _terminate_process(process)
+        return
+    _spawn_background_task(_monitor_fast_process(process, "bar detector", session_id))
+
+
 async def _wait_for_keyframe(stream: Relay, *, max_bytes: int = 4 << 20) -> bytes:
     """Wait until the relay holds a video keyframe and return the stream from it."""
     while True:
@@ -3412,3 +3472,12 @@ async def _stop_if_unwatched(url: str) -> None:
     existing = _get_existing_session(url)
     if existing is not None and _is_fast_live(existing.session) and not existing.session["viewers"]:
         await stop_session(existing.session_id)
+
+
+# A watchdog reconnect closes the relay a detector reads, which ends it.
+def _needs_detector(session: FastLiveSession) -> bool:
+    """Whether the session's relay is running without a running detector."""
+    if session.get("detecting") is True or session["relay"].finished:
+        return False
+    detector = session.get("detector")
+    return detector is None or detector.returncode is not None

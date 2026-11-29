@@ -136,12 +136,22 @@ def atomic_write_json(path: pathlib.Path, value: object) -> None:
         path: Destination file.
         value: JSON-serializable content.
     """
+    atomic_write_text(path, json.dumps(value, indent=2))
+
+
+def atomic_write_text(path: pathlib.Path, text: str) -> None:
+    """Atomically replace a text file while preserving existing permissions.
+
+    Args:
+        path: Destination file.
+        text: Its new content.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     temp_path = pathlib.Path(name)
     try:
         with os.fdopen(fd, "w") as temp:
-            json.dump(value, temp, indent=2)
+            temp.write(text)
             temp.flush()
             if path.exists():
                 os.fchmod(temp.fileno(), path.stat().st_mode & 0o777)

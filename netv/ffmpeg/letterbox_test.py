@@ -186,6 +186,10 @@ class TestDetectionArgs:
             "-",
         ]
 
+    def test_surfaces_are_8_bit_unless_told(self):
+        chain = detection_args("/o/x.txt", "vaapi", cumulative=True)[3]
+        assert chain.startswith("fps=1,hwdownload,format=nv12,")
+
     def test_live_samples_stand_alone(self):
         chain = detection_args("/o/x.txt", "", is_10bit=False, cumulative=False)[3]
         assert "cropdetect=skip=0:reset=1," in chain

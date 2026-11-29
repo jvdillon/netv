@@ -235,35 +235,6 @@ def encoder_crop(
     return media_info.crop
 
 
-def copy_detection_args(
-    hw: HwAccel,
-    source: MediaInfo | None,
-    path: str,
-) -> tuple[list[str], list[str]]:
-    """Detect black bars in a stream-copied live channel, where NVDEC can decode it.
-
-    A copy never decodes, so detection adds a decoder: 4% of a core for 1080p on NVDEC,
-    against 36% in software, which would undo the copy's point.
-
-    Args:
-        hw: Encoder and decode-fallback selection.
-        source: Probed source facts, or None when unknown.
-        path: Detection file to write.
-
-    Returns:
-        inputs: Options placed before the input.
-        outputs: Output options placed before the copy's output; both empty when no
-            hardware decoder fits.
-    """
-    enc_type, _ = _parse_hw(hw)
-    if enc_type != "nvenc" or source is None or source.video_codec not in _get_gpu_nvdec_codecs():
-        return [], []
-    return (
-        ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
-        detection_args(path, "cuda", is_10bit=source.is_10bit, cumulative=False),
-    )
-
-
 def build_hls_ffmpeg_cmd(
     input_url: str,
     hw: HwAccel,
@@ -474,8 +445,9 @@ def build_hls_ffmpeg_cmd(
             cmd.extend(["-segment_list_flags", "+live"])
         cmd.append(f"{output_dir}/sub{i}_%06d.vtt")
 
-    # A copied stream is never decoded, so it has no frames to look for bars in.
-    if detect_bars and not copy_video:
+    # A copied stream is never decoded, so it has no frames to look for bars in. Live
+    # channels skip detection: its sampling branch stalled live GPU encoders.
+    if detect_bars and is_vod and not copy_video:
         hw_frames = next(
             (value for flag, value in pairwise(video_pre) if flag == "-hwaccel_output_format"),
             "",
@@ -485,7 +457,7 @@ def build_hls_ffmpeg_cmd(
                 f"{output_dir}/{detection_file(playlist)}",
                 hw_frames,
                 is_10bit=bool(probed and probed.is_10bit),
-                cumulative=is_vod,
+                cumulative=True,
             ),
         )
 

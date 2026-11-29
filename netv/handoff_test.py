@@ -14,6 +14,7 @@ import uuid
 import pytest
 
 from netv import cache, handoff, testing
+from netv.ffmpeg import probe
 
 
 NOW = 1_800_000_000.0
@@ -379,6 +380,92 @@ class TestLoad:
         (env.users / "eve" / "handoff.json").mkdir()  # Reading a directory raises OSError.
         handoff.load(env.users)
         assert handoff._records == {"ann": {"id": "h1", "recording_live": False}}
+
+    def test_load_rebuilds_an_emptied_recording_playlist(
+        self,
+        env: Env,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        directory = handoff.recording_dir("rec1")
+        directory.mkdir(parents=True)
+        (directory / "stream.m3u8").write_text("")
+        for name in ("seg000.ts", "seg001.ts", "seg002.ts"):
+            (directory / name).write_bytes(b"\x47" * 188)
+        (directory / "seg003.ts").write_bytes(b"")  # Opened as the server stopped.
+        run = testing.FakeRun()
+        run.program(
+            "ffprobe",
+            testing.Program(stdout="0.500000\n"),  # A short first segment still plays.
+            when=str(directory / "seg000.ts"),
+        )
+        run.program(
+            "ffprobe",
+            testing.Program(stdout="4.016000\n"),
+            when=str(directory / "seg001.ts"),
+        )
+        run.program("ffprobe", testing.Program(stdout="N/A\n"), when=str(directory / "seg002.ts"))
+        testing.install_subprocess(monkeypatch, probe, run=run)
+        record = {"id": "h1", "mode": "recording", "recording_id": "rec1"}
+        (env.users / "ann" / "handoff.json").write_text(json.dumps(record))
+        handoff.load(env.users)
+        assert handoff._records == {"ann": {**record, "recording_live": False}}
+        # Unreadable segments are left out; the rest play as a finished recording.
+        assert (directory / "stream.m3u8").read_text() == (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-TARGETDURATION:5\n"
+            "#EXT-X-MEDIA-SEQUENCE:0\n"
+            "#EXT-X-PLAYLIST-TYPE:EVENT\n"
+            "#EXT-X-INDEPENDENT-SEGMENTS\n"
+            "#EXTINF:0.500000,\n"
+            "seg000.ts\n"
+            "#EXTINF:4.016000,\n"
+            "seg001.ts\n"
+            "#EXT-X-ENDLIST\n"
+        )
+        assert "Rebuilt the playlist of recording rec1 from 2 segments" in caplog.messages
+
+    def test_load_keeps_a_playable_recording_playlist(
+        self,
+        env: Env,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        directory = handoff.recording_dir("rec1")
+        directory.mkdir(parents=True)
+        playlist = "#EXTM3U\n#EXTINF:6.000000,\nseg000.ts\n"
+        (directory / "stream.m3u8").write_text(playlist)
+        (directory / "seg000.ts").write_bytes(b"\x47" * 188)
+        run = testing.FakeRun()
+        testing.install_subprocess(monkeypatch, probe, run=run)
+        (env.users / "ann" / "handoff.json").write_text(
+            json.dumps({"id": "h1", "mode": "recording", "recording_id": "rec1"}),
+        )
+        handoff.load(env.users)
+        assert (directory / "stream.m3u8").read_text() == playlist
+        assert run.calls == []
+        assert "ann" in handoff._records
+
+    def test_load_drops_a_handoff_whose_recording_has_nothing_to_play(
+        self,
+        env: Env,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        directory = handoff.recording_dir("rec1")
+        directory.mkdir(parents=True)  # No playlist, and a segment ffprobe cannot read.
+        (directory / "seg000.ts").write_bytes(b"")
+        testing.install_subprocess(monkeypatch, probe, run=testing.FakeRun())
+        (env.users / "ann" / "handoff.json").write_text(
+            json.dumps({"id": "h1", "mode": "recording", "recording_id": "rec1"}),
+        )
+        (env.users / "bob").mkdir()
+        (env.users / "bob" / "handoff.json").write_text(json.dumps({"id": "h2"}))
+        handoff.load(env.users)
+        # The channel then plays live instead of an empty recording.
+        assert handoff._records == {"bob": {"id": "h2", "recording_live": False}}
+        assert not (env.users / "ann" / "handoff.json").exists()
+        assert "Dropped the handoff for ann: recording rec1 has nothing to play" in caplog.messages
 
 
 class TestSave:

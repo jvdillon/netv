@@ -18,7 +18,6 @@ import pytest_asyncio
 from netv import cache, proxy, util
 from netv.cache import HwAccel
 from netv.ffmpeg import commands, fast_start, probe, transcode
-from netv.ffmpeg.letterbox import detection_args
 from netv.ffmpeg.probe import MediaInfo
 from netv.playback_policy import LiveRecoveryPolicy, PlaybackHealth, PlaybackPolicy
 from netv.testing import (
@@ -364,7 +363,7 @@ def _workers(directory: str, *, restarting: bool = False) -> list[list[str]]:
         for hardware in ("software", "nvenc+software", "amf+software", "qsv", "vaapi")
         for upscale in (False, True)
     ]
-    return [*encoders, fast_start.remux_command(directory, "software", None, restarting=restarting)]
+    return [*encoders, fast_start.remux_command(directory, restarting=restarting)]
 
 
 def test_workers_read_the_relay_from_stdin(tmp_path: pathlib.Path):
@@ -645,8 +644,6 @@ def test_encoder_command_for_an_interlaced_surround_broadcast(
         "mpegts",
         "-i",
         "pipe:0",
-        # The player hides bars that every sampled frame of the channel had.
-        *detection_args("/s/low.cropdetect.txt", "cuda", is_10bit=False, cumulative=False),
         "-map",
         "0:v:0",
         "-map",
@@ -1287,6 +1284,30 @@ async def test_unreachable_upstream_fails_startup_and_reports_why(
     assert not list(tmp_path.iterdir())
 
 
+def test_the_bar_detector_decodes_only_keyframes():
+    """Apart from the encoder, so it cannot stall it: 0.5% of a core for 1080i MPEG-2."""
+    assert fast_start.detector_command("/s") == [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-skip_frame",
+        "nokey",
+        "-f",
+        "mpegts",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:v:0",
+        "-filter:v",
+        "fps=1,scale=1000:1000:flags=neighbor,cropdetect=skip=0:reset=1,"
+        "metadata=mode=print:direct=1:file=\\'/s/source.cropdetect.txt\\'",
+        "-f",
+        "null",
+        "-",
+    ]
+
+
 @pytest.mark.parametrize(
     ("restarting", "flags"),
     [
@@ -1301,9 +1322,9 @@ def test_remux_command_copies_the_relay_into_the_dvr_window(
 ):
     configure(tmp_path, live_dvr_mins=30)
     command = (
-        fast_start.remux_command("/s", "software", None, restarting=True)
+        fast_start.remux_command("/s", restarting=True)
         if restarting
-        else fast_start.remux_command("/s", "software", None)
+        else fast_start.remux_command("/s")
     )
     assert command == [
         "ffmpeg",
@@ -1341,25 +1362,6 @@ def test_remux_command_copies_the_relay_into_the_dvr_window(
     ]
 
 
-def test_nvdec_finds_the_bars_of_a_copied_channel(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(commands, "_gpu_nvdec_codecs", {"h264"})
-    source = MediaInfo(video_codec="h264", audio_codec="aac", pix_fmt="yuv420p", height=1080)
-    command = fast_start.remux_command("/s", "nvenc+software", source)
-    i = command.index("-i")
-    assert command[i - 6 : i] == [
-        "-hwaccel",
-        "cuda",
-        "-hwaccel_output_format",
-        "cuda",
-        "-f",
-        "mpegts",
-    ]
-    detect = detection_args("/s/low.cropdetect.txt", "cuda", is_10bit=False, cumulative=False)
-    assert command[i + 2 : i + 2 + len(detect) + 1] == [*detect, "-map"]
-    # The channel itself is still copied.
-    assert command[command.index("-c") + 1] == "copy"
-
-
 @pytest.mark.parametrize("deinterlace", [False, True])
 def test_an_unprobed_worker_deinterlaces_and_scales_as_asked(deinterlace: bool):
     cmd = fast_start.encoder_command("/s", "software", "720p", deinterlace, allow_upscale=False)
@@ -1388,20 +1390,6 @@ def test_only_the_upscale_worker_upscales(
     assert ("dnn_processing" in cmd[cmd.index("-vf") + 1]) is allow_upscale
 
 
-def test_each_live_worker_writes_its_own_detections():
-    """The plain and upscaled workers run side by side in one directory."""
-    for rendition in ("low", "up"):
-        cmd = fast_start.encoder_command(
-            "/s",
-            "software",
-            "1080p",
-            False,
-            allow_upscale=False,
-            rendition=rendition,
-        )
-        assert f"file=\\'/s/{rendition}.cropdetect.txt\\'" in cmd[cmd.index("-filter:v") + 1]
-
-
 @pytest.mark.asyncio
 async def test_dvr_copyable_source_stream_copies_the_relay(
     tmp_path: pathlib.Path,
@@ -1420,7 +1408,7 @@ async def test_dvr_copyable_source_stream_copies_the_relay(
     assert result["playlist"] == f"/transcode/{result['session_id']}/low.m3u8"
     assert "master_playlist" in result
     [remux_cmd] = launcher.commands
-    assert remux_cmd == fast_start.remux_command(str(directory), "software", None)
+    assert remux_cmd == fast_start.remux_command(str(directory))
     # The DVR window: 60 minutes of 1-second segments.
     assert remux_cmd[remux_cmd.index("-hls_list_size") + 1] == "3600"
     # Routing probes the relay's sample; nothing else opens the upstream URL.

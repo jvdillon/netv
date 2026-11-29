@@ -19,7 +19,6 @@ from netv.ffmpeg.commands import (
     _get_gpu_nvdec_codecs,
     build_hls_ffmpeg_cmd,
     can_remux_live,
-    copy_detection_args,
     encoder_crop,
     get_live_hls_list_size,
     get_transcode_dir,
@@ -647,12 +646,12 @@ class TestHlsAssemblyContract:
             if not is_vod:
                 expected += ["-segment_list_flags", "+live"]
             expected += [f"/output/sub{number}_%06d.vtt"]
-        if engine is not None or not has_media:
+        if is_vod and (engine is not None or not has_media):
             expected += detection_args(
                 "/output/stream.cropdetect.txt",
                 "",
                 is_10bit=False,
-                cumulative=is_vod,
+                cumulative=True,
             )
         expected += [
             "-map",
@@ -2415,7 +2414,7 @@ class TestCrop:
         assert "-hwaccel" not in cmd
         assert _vf(cmd).startswith("fps=source_fps,crop=1920:800:0:140,")
         assert _vf(cmd).endswith(scale)
-        assert cmd[cmd.index("-filter:v") + 1] == _detect("", cumulative=True)[3]
+        assert cmd[cmd.index("-filter:v") + 1] == _detect("")[3]
 
 
 class TestCropUpscale:
@@ -2469,22 +2468,20 @@ class TestCropUpscale:
         )
 
 
-def _detect(frames: str, *, cumulative: bool, is_10bit: bool = False) -> list[str]:
-    return detection_args(
-        "/out/stream.cropdetect.txt",
-        frames,
-        is_10bit=is_10bit,
-        cumulative=cumulative,
-    )
+def _detect(frames: str, *, is_10bit: bool = False) -> list[str]:
+    return detection_args("/out/stream.cropdetect.txt", frames, is_10bit=is_10bit, cumulative=True)
 
 
 class TestDetection:
-    @pytest.mark.parametrize("is_vod", [True, False])
-    def test_re_encodes_detect_bars_in_an_output_before_the_main_one(self, is_vod: bool):
-        cmd = _cropped(_letterboxed(crop=None), crop=None, is_vod=is_vod)
-        detect = _detect("", cumulative=is_vod)
+    def test_re_encodes_detect_bars_in_an_output_before_the_main_one(self):
+        cmd = _cropped(_letterboxed(crop=None), crop=None, is_vod=True)
+        detect = _detect("")
         start = cmd.index("-filter:v") - 2
         assert cmd[start : start + len(detect) + 2] == [*detect, "-map", "0:v:0"]
+
+    def test_live_re_encodes_detect_nothing(self):
+        # The sampling branch stalled live GPU encoders.
+        assert "-filter:v" not in _cropped(_letterboxed(crop=None), crop=None, is_vod=False)
 
     def test_detections_sit_beside_the_playlist(self):
         cmd = build_hls_ffmpeg_cmd(
@@ -2531,44 +2528,7 @@ class TestDetection:
         _gpu(fake_run)
         media = _letterboxed(crop=None, video_codec=codec, interlaced=True, is_10bit=True)
         cmd = _cropped(media, hw=hw, crop=None)
-        assert cmd[cmd.index("-filter:v") + 1] == _detect(frames, cumulative=True, is_10bit=True)[3]
-
-
-class TestCopyDetection:
-    def test_nvdec_decodes_a_copied_stream_for_detection(self, fake_run: FakeRun):
-        """Measured: 4% of a core for 1080p on NVDEC, against 36% decoding in software."""
-        _gpu(fake_run)
-        inputs, outputs = copy_detection_args(
-            "nvenc+software",
-            media_info(),
-            "/s/low.cropdetect.txt",
-        )
-        assert inputs == ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-        assert outputs == detection_args(
-            "/s/low.cropdetect.txt",
-            "cuda",
-            is_10bit=False,
-            cumulative=False,
-        )
-
-    @pytest.mark.parametrize(
-        ("hw", "codec"),
-        [
-            ("software", "h264"),
-            ("vaapi", "h264"),
-            ("nvenc+software", "vp9"),
-            ("nvenc+software", ""),
-        ],
-    )
-    def test_without_a_hardware_decoder_a_copy_detects_nothing(
-        self,
-        fake_run: FakeRun,
-        hw: HwAccel,
-        codec: str,
-    ):
-        _gpu(fake_run)
-        source = media_info(video_codec=codec) if codec else None
-        assert copy_detection_args(hw, source, "/s/x.txt") == ([], [])
+        assert cmd[cmd.index("-filter:v") + 1] == _detect(frames, is_10bit=True)[3]
 
 
 def _probed_size(path: Path) -> list[str]:

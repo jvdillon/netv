@@ -647,6 +647,32 @@ def probe_segment(path: str) -> MediaInfo | None:
     return _media_info_from_probe(data, is_hls=False)[0]
 
 
+def segment_duration(path: str) -> float:
+    """Measure how long a local media segment plays.
+
+    Args:
+        path: Local segment file.
+
+    Returns:
+        seconds: Its duration, or 0 when ffprobe cannot read one.
+    """
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        path,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        return float(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0.0
+
+
 def probe_closed_captions(path: str) -> bool:
     """Detect embedded closed-caption data in a local video segment.
 
