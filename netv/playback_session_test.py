@@ -181,7 +181,7 @@ async def test_fallback_command_and_cleanup(
         assert any("dnn_processing=" in arg for arg in upscaled)
         # Nor does the session start an AI Upscale worker beside it.
         assert transcode._is_fast_live(session)
-        assert not session["plan"].upscales(encoder[0], source)
+        assert not session["plan"].upscales(source)
         settings = cache.load_server_settings()
         assert settings["transcode_hw"] == "nvenc+software"
         assert settings.get("max_resolution") == configured_resolution

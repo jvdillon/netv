@@ -649,9 +649,7 @@ class TestHlsAssemblyContract:
         if is_vod and (engine is not None or not has_media):
             expected += detection_args(
                 "/output/stream.cropdetect.txt",
-                "",
-                is_10bit=False,
-                cumulative=True,
+                hw_frames="",
             )
         expected += [
             "-map",
@@ -2469,7 +2467,11 @@ class TestCropUpscale:
 
 
 def _detect(frames: str, *, is_10bit: bool = False) -> list[str]:
-    return detection_args("/out/stream.cropdetect.txt", frames, is_10bit=is_10bit, cumulative=True)
+    return detection_args(
+        "/out/stream.cropdetect.txt",
+        hw_frames=frames,
+        is_10bit=is_10bit,
+    )
 
 
 class TestDetection:

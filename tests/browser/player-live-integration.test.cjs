@@ -539,7 +539,10 @@ test("web live startup and health polls use one shared adaptive session", async 
 });
 
 const cropStyle = (video) =>
-  ["position", "left", "top", "width", "height"].map((name) => video.style[name]);
+  ["position", "left", "top", "width", "height", "maxWidth"].map(
+    (name) => video.style[name],
+  );
+const noCrop = ["", "", "", "", "", ""];
 
 // Runs the two-second polls (crop and progress), intervals that keep running.
 async function pollCrop(p) {
@@ -564,6 +567,7 @@ test("the player shows only the picture once the server finds black bars", async
     "218.75px",
     "1000px",
     "562.5px",
+    "none",
   ]);
   // Not enough samples yet leaves the picture as it is.
   p.setCrop(null);
@@ -572,7 +576,26 @@ test("the player shows only the picture once the server finds black bars", async
   // A frame that is all picture restores the plain video.
   p.setCrop({ left: 0, top: 0, width: 1, height: 1 });
   await pollCrop(p);
-  assert.deepEqual(cropStyle(p.video), ["", "", "", "", ""]);
+  assert.deepEqual(cropStyle(p.video), noCrop);
+  assert.deepEqual(p.errors, []);
+});
+
+test("a pillarboxed picture overflows the player sideways, centered", async () => {
+  // A 4:3 picture in the middle of a 1280x720 frame, in a 1000x1000 player.
+  const p = await player({
+    isVod: true,
+    crop: { left: 0.125, top: 0, width: 0.75, height: 1 },
+  });
+  // The picture fills the width at 1000x750; the frame, 1333 wide, overflows the player.
+  // The page's base styles cap a video at the player's width unless lifted.
+  assert.deepEqual(cropStyle(p.video), [
+    "absolute",
+    "-166.66666666666666px",
+    "125px",
+    "1333.3333333333333px",
+    "750px",
+    "none",
+  ]);
   assert.deepEqual(p.errors, []);
 });
 
@@ -591,7 +614,7 @@ test("a crop answer arriving after its session ended is dropped", async () => {
   await flush();
   release();
   await flush();
-  assert.deepEqual(cropStyle(p.video), ["", "", "", "", ""]);
+  assert.deepEqual(cropStyle(p.video), noCrop);
   assert.deepEqual(p.errors, []);
 });
 
@@ -606,7 +629,7 @@ test("a restarted session's bars come from the new session", async () => {
     p.calls.filter((call) => call.url.startsWith("/transcode/crop/")).map((c) => c.url),
     ["/transcode/crop/session1", "/transcode/crop/session2"],
   );
-  assert.deepEqual(cropStyle(p.video), ["", "", "", "", ""]);
+  assert.deepEqual(cropStyle(p.video), noCrop);
   assert.deepEqual(p.errors, []);
 });
 

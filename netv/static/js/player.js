@@ -1101,11 +1101,13 @@
   // ============================================================
 
   // Sizes the video so only its picture shows, centered in the player: the bars
-  // overflow the container, and the picture keeps its own shape.
+  // overflow the container, and the picture keeps its own shape. maxWidth lifts the
+  // page's base cap of a video at its container's width, which would shrink a
+  // pillarboxed frame back inside the player and shift its picture off center.
   function applyPictureCrop() {
     const crop = pictureCrop;
     if (!crop || !video.videoWidth || !video.videoHeight) {
-      for (const name of ["position", "left", "top", "width", "height"]) {
+      for (const name of ["position", "left", "top", "width", "height", "maxWidth"]) {
         video.style[name] = "";
       }
       return;
@@ -1118,6 +1120,7 @@
     const height = shownHeight / crop.height;
     Object.assign(video.style, {
       position: "absolute",
+      maxWidth: "none",
       width: `${width}px`,
       height: `${height}px`,
       left: `${(box.width - shownWidth) / 2 - crop.left * width}px`,

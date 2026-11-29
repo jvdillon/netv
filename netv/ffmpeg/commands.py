@@ -455,9 +455,8 @@ def build_hls_ffmpeg_cmd(
         cmd.extend(
             detection_args(
                 f"{output_dir}/{detection_file(playlist)}",
-                hw_frames,
+                hw_frames=hw_frames,
                 is_10bit=bool(probed and probed.is_10bit),
-                cumulative=True,
             ),
         )
 

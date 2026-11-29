@@ -1,7 +1,6 @@
 """Live fast start: one worker per session, fed by the relay over stdin."""
 
 from datetime import datetime, timezone
-from typing import Final
 from urllib import parse
 
 import math
@@ -19,12 +18,7 @@ from netv.ffmpeg.commands import (
     limit_live_video_bitrate,
     live_video_bitrates,
 )
-from netv.ffmpeg.letterbox import detection_args, detection_file
 from netv.ffmpeg.probe import MediaInfo
-
-
-# Every rendition of a live session scales the same frame, so one detector serves all.
-LIVE_DETECTIONS: Final = detection_file("source.m3u8")
 
 
 def live_buffer_durations(
@@ -232,34 +226,47 @@ def recorder_command(
     return cmd
 
 
-def detector_command(directory: str) -> list[str]:
-    """Sample the relay's keyframes for black bars, beside the session's worker.
+def detector_command() -> list[str]:
+    """Print black-bar detections of the relay's keyframes, read from stdin, to stdout.
 
-    A detection output inside the GPU encoder stalled it. Decoding only keyframes
-    in software costs 0.5% of a core for 1080i MPEG-2, against 8.5% for every frame.
-
-    Args:
-        directory: Session directory receiving LIVE_DETECTIONS.
+    It runs beside the session's worker: a detection output inside the GPU encoder
+    stalled it. Decoding only keyframes in software costs 0.5% of a core for 1080i
+    MPEG-2, against 8.5% for every frame.
 
     Returns:
-        cmd: FFmpeg arguments reading the relay from stdin.
+        cmd: FFmpeg arguments.
     """
     return [
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
         "error",
+        # Detection starts 0.3 s into the stream rather than after 5 s of analysis.
+        "-analyzeduration",
+        "300000",
         "-skip_frame",
         "nokey",
         "-f",
         "mpegts",
         "-i",
         "pipe:0",
-        *detection_args(
-            f"{directory}/{LIVE_DETECTIONS}",
-            "",
-            cumulative=False,  # pragma: no mutate[truthiness]
-        ),
+        "-map",
+        "0:v:0",
+        "-filter:v",
+        # Blacking out the corners hides a channel's logo, which sits in a bar's corner;
+        # the middle of each edge still finds the bars. Bars are true black (16): a
+        # limit of 18 leaves dark picture as picture. direct=1: ffmpeg otherwise holds
+        # ~32 KB, minutes of detections. pipe:1, not /dev/stdout, which cannot be
+        # opened when stdout is a socket, as uvloop's are.
+        "drawbox=x=0:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
+        "drawbox=x=iw*4/5:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
+        "drawbox=x=0:y=ih*4/5:w=iw/5:h=ih/5:c=black:t=fill,"
+        "drawbox=x=iw*4/5:y=ih*4/5:w=iw/5:h=ih/5:c=black:t=fill,"
+        "cropdetect=limit=18/255:round=2:reset=1:skip=0,"
+        "metadata=mode=print:direct=1:file=\\'pipe:1\\'",
+        "-f",
+        "null",
+        "-",
     ]
 
 
@@ -432,14 +439,16 @@ def segment_pts(path: pathlib.Path) -> float | None:
 _UNIT_START = re.compile(rb"\x47[\x40-\x5f]")
 
 
-def keyframe_replay(data: bytes) -> bytes | None:
-    """MPEG-TS from the last video keyframe, prefixed with the stream's PAT and PMT.
+def keyframe_replay(data: bytes, *, earliest: bool = False) -> bytes | None:
+    """MPEG-TS from a video keyframe, prefixed with the stream's PAT and PMT.
 
     A worker fed this decodes from its first packet, so its stream analysis is
     nearly instant; nothing before a keyframe is decodable anyway.
 
     Args:
         data: MPEG-TS packets; may start mid-packet.
+        earliest: Start at the first keyframe, keeping all decodable history, rather
+            than the last, the newest picture.
 
     Returns:
         replay: PAT, PMT, and the packets from the keyframe on, or None before
@@ -473,6 +482,7 @@ def keyframe_replay(data: bytes) -> bytes | None:
             and len(payload) > 3
             and payload[:3] == b"\x00\x00\x01"
             and 0xE0 <= payload[3] <= 0xEF  # A video stream id.
+            and (keyframe is None or not earliest)
         ):
             keyframe = offset
     if keyframe is None or not pat or not pmt:

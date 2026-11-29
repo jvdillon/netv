@@ -57,8 +57,8 @@ from netv.ffmpeg.commands import (
     live_video_bitrates,
     uses_audio_passthrough,
 )
+from netv.ffmpeg.dynamic_crop import CropTracker, DetectionReader
 from netv.ffmpeg.fast_start import (
-    LIVE_DETECTIONS,
     closed_caption_master_playlist,
     dated_playlist,
     detector_command,
@@ -193,6 +193,8 @@ class TranscodeSession(TypedDict, total=False):
     pipeline_restart_log_at: float
     # The crop every ffmpeg of a VOD session cuts, so its segments share a frame size.
     crop: CropBox
+    # A live session's black-bar verdicts, from its detector: the picture players show.
+    crop_tracker: CropTracker
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -265,11 +267,11 @@ class _FastLivePlan:
         )
         return cmd, "upscale" if upscale else "encoder"
 
-    def upscales(self, directory: str, source: MediaInfo | None) -> bool:
+    def upscales(self, source: MediaInfo | None) -> bool:
         """Whether an AI Upscale worker would apply to ``source`` (a TensorRT engine fits)."""
         if self.bandwidth_saver:
             return False
-        cmd, _ = self.worker(directory, source, restarting=False, rendition="up")
+        cmd, _ = self.worker("", source, restarting=False, rendition="up")
         return any("dnn_processing" in arg for arg in cmd)
 
 
@@ -286,8 +288,7 @@ class FastLiveSession(TranscodeSession):
     relay: Relay
     # Set once the source is probed and a worker launches.
     subscription: NotRequired[Subscription]
-    # Set once a player asks for the picture area: the process finding black bars.
-    detecting: NotRequired[bool]  # While one launches.
+    # Set once the source is probed: the process finding black bars (`crop_tracker`).
     detector: NotRequired[asyncio.subprocess.Process]
     detector_subscription: NotRequired[Subscription]
     master_audio_bitrate: NotRequired[int]
@@ -1231,32 +1232,6 @@ def get_session_progress(session_id: str, username: str) -> SessionProgress | No
     }
 
 
-async def picture_crop(session_id: str, username: str) -> CropBox | None:
-    """``crop_view``, first starting a live session's bar detector.
-
-    Args:
-        session_id: Session to inspect.
-        username: Viewer asking; another user's session is not found.
-
-    Returns:
-        crop: As ``crop_view``.
-    """
-    detect: FastLiveSession | None = None
-    if user_session(session_id, username) is not None:
-        with _transcode_lock:
-            session = _transcode_sessions.get(session_id)
-            # Set before awaiting, so overlapping requests start one detector.
-            if session is not None and _is_fast_live(session) and _needs_detector(session):
-                session["detecting"] = True
-                detect = session
-    if detect is not None:
-        try:
-            await _launch_detector(session_id, detect)
-        finally:
-            detect["detecting"] = False
-    return await asyncio.to_thread(crop_view, session_id, username)
-
-
 def crop_view(session_id: str, username: str) -> CropBox | None:
     """The part of a session's output frame that is picture, for players to show alone.
 
@@ -1274,16 +1249,16 @@ def crop_view(session_id: str, username: str) -> CropBox | None:
     session = user_session(session_id, username)
     if session is None:
         raise fastapi.HTTPException(404, "Session not found")
-    # A tight early box shows a little less picture until it widens; the encoder
-    # cache, which cuts pixels for good, waits the full minute. A live channel's box
-    # spans its last half minute, so it follows the channel from ads to shows; a
-    # file's detections are cumulative, so its last sample already spans them all.
-    is_vod = session.get("is_vod") is True
-    detections = detection_file(playlist_file(session)) if is_vod else LIVE_DETECTIONS
-    seen = detected_crop(f"{session['dir']}/{detections}", min_samples=5, window=30)
-    if seen is None:
-        return None
-    return seen.within(session.get("crop", CropBox()))
+    if session.get("is_vod") is True:
+        # A tight early box shows a little less picture until it widens; the encoder
+        # cache, which cuts pixels for good, waits the full minute.
+        seen = detected_crop(
+            f"{session['dir']}/{detection_file(playlist_file(session))}",
+            min_samples=5,
+        )
+        return None if seen is None else seen.within(session.get("crop", CropBox()))
+    tracker = session.get("crop_tracker")
+    return None if tracker is None else tracker.picture
 
 
 def clear_url_session(url: str) -> str | None:
@@ -1705,13 +1680,14 @@ async def _launch_ffmpeg(
     cmd: list[str],
     *,
     stdin: int = asyncio.subprocess.DEVNULL,
+    stdout: int = asyncio.subprocess.DEVNULL,
 ) -> asyncio.subprocess.Process:
     """Launch ffmpeg; a caller cancelled mid-launch still terminates the process."""
     launch = asyncio.create_task(
         asyncio.create_subprocess_exec(
             *cmd,
             stdin=stdin,
-            stdout=asyncio.subprocess.DEVNULL,
+            stdout=stdout,
             stderr=asyncio.subprocess.PIPE,
             env=proxy.ffmpeg_env(),
         ),
@@ -3222,7 +3198,7 @@ async def _launch_worker(
         source,
         restarting=previous_segments is not None,
         rendition=session.get("rendition", "low"),
-        grid_offset=(first_video_pts(sample) or 0.0) % 1,
+        grid_offset=_grid_offset(sample),
     )
     if previous_segments is not None:
         cmd = _prepare_encoder_restart(cmd, previous_segments)
@@ -3245,7 +3221,10 @@ async def _launch_worker(
             session["audio_passthrough"] = uses_audio_passthrough(source, plan.audio_passthrough)
             session["master_audio_bitrate"] = surround_audio_bitrate(source, plan.audio_passthrough)
         _spawn_background_task(_monitor_fast_process(process, role, session_id))
-        if previous_segments is None and plan.upscales(session["dir"], source):
+        # Each relay gets a detector: a reconnect's new relay ends the old one's input.
+        if fresh_relay:
+            _spawn_background_task(_launch_detector(session_id, session))
+        if previous_segments is None and plan.upscales(source):
             _spawn_background_task(_upgrade_to_upscale(session_id, session, source))
         closed_captions = await captions
         with _transcode_lock:
@@ -3265,18 +3244,46 @@ async def _launch_worker(
     return process
 
 
-async def _launch_detector(session_id: str, session: FastLiveSession) -> None:
-    """Sample the relay for black bars in a process of its own, from its last keyframe."""
+# It starts from the relay's earliest keyframe: the seconds a shape must hold before it
+# is cropped are often already buffered. It probes that replay for the frame size, a
+# second at a time as it grows: some H.264 channels send their parameter sets seconds
+# into the stream, so the worker's one-keyframe sample can lack them.
+async def _launch_detector(
+    session_id: str,
+    session: FastLiveSession,
+    *,
+    size_attempts: int = 10,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+) -> None:
+    """Follow the relay's black bars in a process of its own."""
     stream = session["relay"]
-    history = stream.history()
-    replay, received = keyframe_replay(history) or history, stream.stats.bytes_received
-    process = await _launch_ffmpeg(detector_command(session["dir"]), stdin=asyncio.subprocess.PIPE)
+    path = pathlib.Path(session["dir"]) / "detector.ts"
+    for attempt in range(size_attempts):
+        if attempt:
+            await sleep(1.0)
+        history = stream.history()
+        replay = keyframe_replay(history, earliest=True) or history
+        received = stream.stats.bytes_received
+        await asyncio.to_thread(path.write_bytes, replay)
+        source = await asyncio.to_thread(probe_segment, str(path))
+        if source is not None and source.width and source.height:
+            break
+    else:
+        log.warning("Fast-start session %s finds no bars: no frame size was probed", session_id)
+        return
+    process = await _launch_ffmpeg(
+        detector_command(),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
     if process.stdin is None:
         raise ValueError("Expected process.stdin is not None.")
+    tracker = CropTracker(width=source.width, height=source.height)
     with _transcode_lock:
         current = _transcode_sessions.get(session_id) is session
         if current:
             session["detector"] = process
+            session["crop_tracker"] = tracker
             session["detector_subscription"] = stream.subscribe(
                 process.stdin,
                 replay=_since(stream, replay, received),
@@ -3286,6 +3293,23 @@ async def _launch_detector(session_id: str, session: FastLiveSession) -> None:
         await _terminate_process(process)
         return
     _spawn_background_task(_monitor_fast_process(process, "bar detector", session_id))
+    _spawn_background_task(_follow_detections(process, tracker))
+
+
+async def _follow_detections(process: asyncio.subprocess.Process, tracker: CropTracker) -> None:
+    """Feed the detector's detections to ``tracker`` until it exits."""
+    if process.stdout is None:
+        raise ValueError("Expected process.stdout is not None.")
+    reader = DetectionReader()
+    while line := await process.stdout.readline():
+        if (detection := reader.feed(line)) is not None:
+            tracker.feed(detection)
+
+
+def _grid_offset(replay: bytes) -> float:
+    """Source time of a worker's first frame, modulo one second; 0 without one."""
+    pts = first_video_pts(replay)
+    return 0.0 if pts is None else pts % 1
 
 
 async def _wait_for_keyframe(stream: Relay, *, max_bytes: int = 4 << 20) -> bytes:
@@ -3341,7 +3365,7 @@ async def _upgrade_to_upscale(
         source,
         restarting=False,
         rendition="up",
-        grid_offset=(first_video_pts(replay) or 0.0) % 1,
+        grid_offset=_grid_offset(replay),
     )
     process = await _launch_ffmpeg(cmd, stdin=asyncio.subprocess.PIPE)
     directory = session["dir"]
@@ -3472,12 +3496,3 @@ async def _stop_if_unwatched(url: str) -> None:
     existing = _get_existing_session(url)
     if existing is not None and _is_fast_live(existing.session) and not existing.session["viewers"]:
         await stop_session(existing.session_id)
-
-
-# A watchdog reconnect closes the relay a detector reads, which ends it.
-def _needs_detector(session: FastLiveSession) -> bool:
-    """Whether the session's relay is running without a running detector."""
-    if session.get("detecting") is True or session["relay"].finished:
-        return False
-    detector = session.get("detector")
-    return detector is None or detector.returncode is not None

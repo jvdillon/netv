@@ -107,26 +107,10 @@ class TestDetectedCrop:
         assert detected_crop(path) is None
         assert detected_crop(path, min_samples=59) == SCOPE
 
-    def test_a_window_follows_the_picture_as_it_changes(self, tmp_path: Path):
-        """Live samples are per frame: an ad's full frame passes, the show's bars return."""
-        full = "".join(block(frame, 0, 999, 0, 999) for frame in range(10))
-        path = _detections(tmp_path, full, scope_blocks(10, 39))
-        assert detected_crop(path, min_samples=5, window=30) == SCOPE
-        assert detected_crop(path, min_samples=5, window=31) == _FULL
-
-    def test_a_window_skips_samples_without_picture(self, tmp_path: Path):
-        path = _detections(tmp_path, scope_blocks(0, 4), block(5, 999, 0, 999, 0))
-        assert detected_crop(path, min_samples=5, window=30) == SCOPE
-
-    def test_a_window_needs_enough_samples(self, tmp_path: Path):
-        path = _detections(tmp_path, scope_blocks(0, 3))
-        assert detected_crop(path, min_samples=5, window=30) is None
-
     def test_only_the_file_s_tail_is_read(self, tmp_path: Path):
-        """A day of live samples is megabytes; a poll every few seconds reads its end."""
+        """Hours of samples are megabytes; a poll every few seconds reads its end."""
         path = _detections(tmp_path, block(0, 0, 999, 0, 999) * 2000, scope_blocks(2000, 2059))
         assert detected_crop(path) == SCOPE
-        assert detected_crop(path, min_samples=5, window=30) == SCOPE
 
     @pytest.mark.parametrize(
         "edges",
@@ -175,7 +159,7 @@ class TestDetectionArgs:
         ],
     )
     def test_samples_one_frame_a_second(self, hw_frames: str, is_10bit: bool, download: str):
-        args = detection_args("/out/x.txt", hw_frames, is_10bit=is_10bit, cumulative=True)
+        args = detection_args("/out/x.txt", hw_frames=hw_frames, is_10bit=is_10bit)
         assert args == [
             "-map",
             "0:v:0",
@@ -187,15 +171,11 @@ class TestDetectionArgs:
         ]
 
     def test_surfaces_are_8_bit_unless_told(self):
-        chain = detection_args("/o/x.txt", "vaapi", cumulative=True)[3]
+        chain = detection_args("/o/x.txt", hw_frames="vaapi")[3]
         assert chain.startswith("fps=1,hwdownload,format=nv12,")
 
-    def test_live_samples_stand_alone(self):
-        chain = detection_args("/o/x.txt", "", is_10bit=False, cumulative=False)[3]
-        assert "cropdetect=skip=0:reset=1," in chain
-
     def test_escapes_the_output_path(self):
-        chain = detection_args("/a:b,c [d]';e/x.txt", "", is_10bit=False, cumulative=True)[3]
+        chain = detection_args("/a:b,c [d]';e/x.txt", hw_frames="")[3]
         assert chain.endswith("file=\\'/a:b\\,c \\[d\\]\\'\\\\\\'\\'\\;e/x.txt\\'")
 
 
@@ -221,7 +201,7 @@ def _source(tmp_path: Path, *, picture: str, seconds: int = 4) -> Path:
 
 @pytest.mark.cli_ffmpeg
 def test_detections_reach_disk_while_ffmpeg_runs(tmp_path: Path):
-    """A live transcode never exits; buffered detections would arrive minutes late."""
+    """Players read detections while the transcode runs; buffered ones arrive late."""
     path = str(tmp_path / "x.txt")
     source = "color=black:s=1920x1080:r=10,drawbox=x=0:y=140:w=1920:h=800:c=white:t=fill"
     process = subprocess.Popen(
@@ -236,7 +216,7 @@ def test_detections_reach_disk_while_ffmpeg_runs(tmp_path: Path):
             "lavfi",
             "-i",
             source,
-            *detection_args(path, "", is_10bit=False, cumulative=False),
+            *detection_args(path, hw_frames=""),
         ],
         stdout=subprocess.PIPE,
         text=True,
@@ -248,7 +228,7 @@ def test_detections_reach_disk_while_ffmpeg_runs(tmp_path: Path):
             if line.startswith("frame=") and int(line.removeprefix("frame=")) >= 2:
                 break
         assert process.poll() is None
-        assert detected_crop(path, min_samples=2, window=30) == SCOPE
+        assert detected_crop(path, min_samples=2) == SCOPE
     finally:
         process.kill()
         process.wait()
@@ -268,7 +248,7 @@ def test_ffmpeg_finds_the_bars(tmp_path: Path, bars: str):
             "error",
             "-i",
             str(_source(tmp_path, picture=picture)),
-            *detection_args(path, "", is_10bit=False, cumulative=True),
+            *detection_args(path, hw_frames=""),
         ],
         check=True,
     )

@@ -1,0 +1,141 @@
+"""Tests for dynamic_crop.py: the live picture shape a channel's detections settle on."""
+
+from collections.abc import Sequence
+
+import pytest
+
+from netv.ffmpeg.dynamic_crop import CropTracker, Detection, DetectionReader
+from netv.ffmpeg.letterbox import CropBox
+
+
+# cropdetect's crops of 1920x1080 frames, as x, y, w, h.
+_SCOPE = (0, 140, 1920, 800)  # 2.40:1 letterbox.
+_SCOPE_BOX = CropBox(top=round(140 / 1080, 4), height=round(800 / 1080, 4))
+_FLAT = (0, 22, 1920, 1036)  # 1.85:1 letterbox.
+_PILLAR = (240, 0, 1440, 1080)  # 4:3 pillarbox.
+_FULL = (0, 0, 1920, 1080)
+
+
+def _tracker(crops: Sequence[tuple[int, int, int, int]], *, start: float = 0.0) -> CropTracker:
+    tracker = CropTracker(width=1920, height=1080)
+    _feed(tracker, crops, start=start)
+    return tracker
+
+
+def _feed(
+    tracker: CropTracker,
+    crops: Sequence[tuple[int, int, int, int]],
+    *,
+    start: float = 0.0,
+) -> None:
+    """Feed one detection a second."""
+    for i, (x, y, w, h) in enumerate(crops):
+        tracker.feed(Detection(x=x, y=y, w=w, h=h, pts=start + i))
+
+
+def test_the_whole_frame_shows_until_a_shape_holds():
+    assert CropTracker(width=1920, height=1080).picture == CropBox()
+    assert _tracker([_SCOPE, _SCOPE]).picture == CropBox()
+    assert _tracker([_SCOPE] * 3).picture == _SCOPE_BOX
+
+
+def test_cropdetect_s_jitter_is_the_same_shape():
+    """Edges within a few pixels of a standard shape are that shape, exactly."""
+    assert _tracker([(0, 138, 1920, 804), (2, 141, 1916, 798), _SCOPE]).picture == _SCOPE_BOX
+
+
+def test_a_shape_seen_before_or_the_whole_frame_returns_after_two_in_a_row():
+    tracker = _tracker([_SCOPE] * 3)
+    _feed(tracker, [_FULL], start=3)
+    assert tracker.picture == _SCOPE_BOX
+    _feed(tracker, [_FULL], start=4)
+    assert tracker.picture == CropBox()
+    _feed(tracker, [_SCOPE, _SCOPE], start=5)
+    assert tracker.picture == _SCOPE_BOX
+
+
+@pytest.mark.parametrize(
+    "dark",
+    [
+        (0, 400, 1920, 200),  # A lit middle strip.
+        (0, 100, 1920, 880),  # Centered, but 2.18:1 is no standard shape.
+        (240, 140, 1440, 800),  # Bars on both axes at once.
+        (0, 0, 0, 0),  # All black.
+    ],
+)
+def test_other_detections_change_nothing(dark: tuple[int, int, int, int]):
+    tracker = _tracker([_SCOPE] * 3 + [dark] * 10)
+    assert tracker.picture == _SCOPE_BOX
+
+
+_SUNDANCE_BOX = CropBox(top=round(74 / 1080, 4), height=round(932 / 1080, 4))
+
+
+def test_a_2_06_letterbox_is_a_standard_shape():
+    """Sundance TV airs scope films at 2.06:1."""
+    assert _tracker([(0, 74, 1920, 932)] * 3).picture == _SUNDANCE_BOX
+
+
+def test_the_thinner_bar_is_both_bars():
+    """Dark picture only widens a bar, so the thinner of a pair is the true one."""
+    # Sundance TV's dark scenes of a 2.06:1 film: dark tops, dark right sides.
+    dark = [(0, 118, 1920, 888), (0, 244, 1716, 762), (0, 130, 1920, 874)]
+    assert _tracker(dark).picture == _SUNDANCE_BOX
+
+
+def test_a_stream_may_start_on_the_whole_frame():
+    assert _tracker([_FULL, _SCOPE, _SCOPE, _SCOPE]).picture == _SCOPE_BOX
+
+
+def test_a_dark_scene_s_unlit_side_leaves_the_bars_to_judge():
+    """Each axis is judged alone: a scope movie's dark scene keeps scope's rows."""
+    assert _tracker([(0, 140, 1300, 800), (600, 140, 1320, 800)] * 2).picture == _SCOPE_BOX
+    pillar = _tracker([(240, 0, 1440, 700), (240, 300, 1440, 780)] * 2).picture
+    assert pillar == CropBox(left=0.125, width=0.75)
+
+
+def test_a_new_shape_waits_its_own_two_seconds():
+    tracker = _tracker([_SCOPE] * 3 + [_FLAT] * 2)
+    assert tracker.picture == _SCOPE_BOX
+    _feed(tracker, [_FLAT], start=5)
+    # 1.85:1 is exactly 1038 of 1080 rows; cropdetect saw 1036.
+    assert tracker.picture == CropBox(top=round(21 / 1080, 4), height=round(1038 / 1080, 4))
+
+
+def test_shapes_hold_across_other_detections():
+    assert _tracker([_SCOPE, (0, 400, 1920, 200), _SCOPE]).picture == _SCOPE_BOX
+
+
+@pytest.mark.parametrize("jump", [100.0, -100.0])
+def test_a_timestamp_jump_restarts_a_hold(jump: float):
+    tracker = _tracker([_PILLAR, _PILLAR])
+    _feed(tracker, [_PILLAR], start=1 + jump)
+    assert tracker.picture == CropBox()
+    _feed(tracker, [_PILLAR, _PILLAR], start=2 + jump)
+    assert tracker.picture == CropBox(left=0.125, width=0.75)
+
+
+def test_detections_are_read_from_the_metadata_filter_s_lines():
+    lines = [
+        b"frame:0    pts:900000  pts_time:10\n",
+        b"lavfi.cropdetect.x1=0\n",
+        b"lavfi.cropdetect.w=1920\n",
+        b"lavfi.cropdetect.h=800\n",
+        b"lavfi.cropdetect.x=0\n",
+        b"lavfi.cropdetect.y=140\n",
+        b"lavfi.cropdetect.limit=0.094118\n",
+        # A stray key between frames completes nothing; undecodable bytes are skipped.
+        b"lavfi.cropdetect.limit=0.094118\n",
+        b"\xff\xfe\n",
+        b"frame:1    pts:990000  pts_time:11\n",
+        b"lavfi.cropdetect.x=-2\n",
+    ]
+    reader = DetectionReader()
+    parsed = [d for line in lines if (d := reader.feed(line)) is not None]
+    assert parsed == [Detection(x=0, y=140, w=1920, h=800, pts=10.0)]
+
+
+if __name__ == "__main__":
+    from codedoctor.lib.testing.runner import test_main
+
+    test_main(__file__)

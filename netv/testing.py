@@ -369,6 +369,7 @@ class FakeProcess:
         exit_code: Code ``wait()`` reports when the process ends on its own;
             ``None`` keeps it running until signalled.
         stderr: Lines the process writes to stderr before EOF.
+        stdout: Lines the process writes to stdout before EOF.
         ignores_terminate: Survive SIGTERM, so callers must escalate to SIGKILL.
         exited: Start already reaped with ``exit_code`` (0 when it is ``None``).
         reaped: Signals raise ``ProcessLookupError``, as for a vanished pid.
@@ -382,6 +383,7 @@ class FakeProcess:
         *,
         exit_code: int | None = 0,
         stderr: Iterable[bytes] = (),
+        stdout: Iterable[bytes] = (),
         ignores_terminate: bool = False,
         exited: bool = False,
         reaped: bool = False,
@@ -392,6 +394,7 @@ class FakeProcess:
         self.exit_code = exit_code
         self.stdin = FakeSink()
         self.stderr: FakeStream | None = FakeStream(stderr)
+        self.stdout: FakeStream | None = FakeStream(stdout)
         self.signals: list[str] = []
         self.waits = 0
         self.ignores_terminate = ignores_terminate

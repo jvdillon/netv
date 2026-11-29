@@ -7,6 +7,7 @@ import asyncio
 import math
 import os
 import pathlib
+import socket
 import subprocess
 import time
 
@@ -18,6 +19,8 @@ import pytest_asyncio
 from netv import cache, proxy, util
 from netv.cache import HwAccel
 from netv.ffmpeg import commands, fast_start, probe, transcode
+from netv.ffmpeg.dynamic_crop import CropTracker, DetectionReader
+from netv.ffmpeg.letterbox import CropBox
 from netv.ffmpeg.probe import MediaInfo
 from netv.playback_policy import LiveRecoveryPolicy, PlaybackHealth, PlaybackPolicy
 from netv.testing import (
@@ -715,6 +718,24 @@ def test_ready_bitrate_counts_one_segment_when_asked(tmp_path: pathlib.Path):
     assert fast_start.ready_bitrate(str(tmp_path), path.name, minimum_segments=1) == 0
 
 
+def test_ready_bitrate_boundaries(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    """Two segments by default, of 1000 bytes or more, the last three, a playlist 10 s old."""
+    sizes = {"low_0.ts": 999, "low_1.ts": 1000, "low_2.ts": 2000, "low_3.ts": 1500}
+    for name, size in sizes.items():
+        (tmp_path / name).write_bytes(b"\x47" * size)
+    path = tmp_path / "low.m3u8"
+    path.write_text("#EXTM3U\n" + "".join(f"#EXTINF:2,\n{name}\n" for name in sizes))
+    os.utime(path, (90, 90))
+    install_clock(monkeypatch, FakeClock(now=100), fast_start)
+    # The first segment, too small to count, has left the last three.
+    assert fast_start.ready_bitrate(str(tmp_path), path.name) == 8000
+    path.write_text("#EXTM3U\n#EXTINF:2,\nlow_1.ts\n#EXTINF:2,\nlow_2.ts\n")
+    os.utime(path, (90, 90))
+    assert fast_start.ready_bitrate(str(tmp_path), path.name) == 8000
+    install_clock(monkeypatch, FakeClock(now=100.5), fast_start)
+    assert fast_start.ready_bitrate(str(tmp_path), path.name) == 0
+
+
 @pytest.mark.parametrize("hardware", ["nvenc+software", "software", "amf+software", "qsv"])
 @pytest.mark.parametrize(
     "resolution,target,maximum",
@@ -1033,6 +1054,10 @@ def test_keyframe_replay_starts_at_the_last_keyframe_with_the_tables():
     assert fast_start.keyframe_replay(
         stream,
     ) == pat_packet() + pmt_packet() + second + video_packet(2)
+    # A detector wants every decodable second the history holds.
+    assert fast_start.keyframe_replay(stream, earliest=True) == pat_packet() + pmt_packet() + (
+        first + video_packet(1) + second + video_packet(2)
+    )
     # History trimmed mid-packet resynchronizes; tables after the keyframe still count.
     trimmed = b"\x00" * 100 + first + video_packet(1) + pat_packet() + pmt_packet()
     assert (
@@ -1286,11 +1311,13 @@ async def test_unreachable_upstream_fails_startup_and_reports_why(
 
 def test_the_bar_detector_decodes_only_keyframes():
     """Apart from the encoder, so it cannot stall it: 0.5% of a core for 1080i MPEG-2."""
-    assert fast_start.detector_command("/s") == [
+    assert fast_start.detector_command() == [
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
         "error",
+        "-analyzeduration",
+        "300000",
         "-skip_frame",
         "nokey",
         "-f",
@@ -1300,12 +1327,78 @@ def test_the_bar_detector_decodes_only_keyframes():
         "-map",
         "0:v:0",
         "-filter:v",
-        "fps=1,scale=1000:1000:flags=neighbor,cropdetect=skip=0:reset=1,"
-        "metadata=mode=print:direct=1:file=\\'/s/source.cropdetect.txt\\'",
+        "drawbox=x=0:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
+        "drawbox=x=iw*4/5:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
+        "drawbox=x=0:y=ih*4/5:w=iw/5:h=ih/5:c=black:t=fill,"
+        "drawbox=x=iw*4/5:y=ih*4/5:w=iw/5:h=ih/5:c=black:t=fill,"
+        "cropdetect=limit=18/255:round=2:reset=1:skip=0,"
+        "metadata=mode=print:direct=1:file=\\'pipe:1\\'",
         "-f",
         "null",
         "-",
     ]
+
+
+@pytest.mark.cli_ffmpeg
+@pytest.mark.parametrize(
+    ("drawn", "picture"),
+    [
+        # A 2.40:1 picture.
+        (
+            "drawbox=x=0:y=140:w=1920:h=800:c=gray:t=fill",
+            CropBox(top=round(140 / 1080, 4), height=round(800 / 1080, 4)),
+        ),
+        # A 2.06:1 picture with the channel's logo in the bottom bar's corner.
+        (
+            "drawbox=x=0:y=74:w=1920:h=932:c=gray:t=fill,"
+            "drawbox=x=1700:y=1020:w=180:h=40:c=white:t=fill",
+            CropBox(top=round(74 / 1080, 4), height=round(932 / 1080, 4)),
+        ),
+        # A 4:3 picture.
+        ("drawbox=x=240:y=0:w=1440:h=1080:c=gray:t=fill", CropBox(left=0.125, width=0.75)),
+    ],
+)
+def test_the_bar_detector_finds_a_letterboxed_channel_s_shape(
+    tmp_path: pathlib.Path,
+    drawn: str,
+    picture: CropBox,
+):
+    """Real ffmpeg: a letterboxed 1080p channel, a keyframe a second, cropped after 2 s."""
+    source = tmp_path / "scope.ts"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=black:s=1920x1080:r=5:d=4,{drawn}",
+            "-c:v",
+            "mpeg2video",
+            "-g",
+            "5",
+            str(source),
+        ],
+        check=True,
+    )
+    # The server's uvloop gives a subprocess a socket for stdout, which /dev/stdout
+    # cannot open.
+    ours, theirs = socket.socketpair()
+    with ours, theirs, source.open("rb") as relay:
+        subprocess.run(
+            fast_start.detector_command(),
+            stdin=relay,
+            stdout=theirs.fileno(),
+            check=True,
+        )
+        theirs.close()
+        detections = ours.makefile("rb").readlines()
+    reader, tracker = DetectionReader(), CropTracker(width=1920, height=1080)
+    for line in detections:
+        if (detection := reader.feed(line)) is not None:
+            tracker.feed(detection)
+    assert tracker.picture == picture
 
 
 @pytest.mark.parametrize(

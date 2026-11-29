@@ -1,8 +1,9 @@
 """Black-bar detection: where the picture sits in its frame, and the crop that keeps it.
 
-A transcode samples one decoded frame a second through ``cropdetect`` into a
+A file's transcode samples one decoded frame a second through ``cropdetect`` into a
 detection file beside its playlist (``detection_file``). Frames are scaled to a fixed
-grid first, so a detected box is a fraction of the frame, whatever the resolution.
+grid first, so a detected box is a fraction of the frame, whatever the resolution. Live
+channels follow their detections with ``dynamic_crop`` instead.
 """
 
 from __future__ import annotations
@@ -118,17 +119,16 @@ def detection_args(
     path: str,
     hw_frames: str,
     *,
-    cumulative: bool,
     is_10bit: bool = False,
 ) -> list[str]:
-    """An extra ffmpeg output sampling decoded frames for black bars.
+    """An extra ffmpeg output sampling a decoded frame a second for black bars.
+
+    Each sample holds every picture edge seen so far: a file's picture is fixed.
 
     Args:
         path: Detection file to write.
         hw_frames: ``-hwaccel_output_format`` of the decoded frames; "" for system memory.
         is_10bit: Whether VAAPI or QSV surfaces hold 10-bit frames.
-        cumulative: Each sample holds every picture edge seen so far (a file, whose
-            picture is fixed); otherwise each sample stands alone (a live channel).
 
     Returns:
         args: Output options to place before the command's main output.
@@ -141,10 +141,12 @@ def detection_args(
         "": "",
     }.get(hw_frames, f"hwdownload,format={'p010le' if is_10bit else 'nv12'},")
     scale = "" if hw_frames == "cuda" else f"scale={_GRID}:{_GRID}:flags=neighbor,"
-    detect = "cropdetect=skip=0" if cumulative else "cropdetect=skip=0:reset=1"
-    # direct=1: ffmpeg otherwise buffers ~32 KB (minutes of samples) before writing, and a
-    # live transcode never exits to flush it.
-    chain = f"fps=1,{download}{scale}{detect},metadata=mode=print:direct=1:file={_quoted(path)}"
+    # direct=1: ffmpeg otherwise buffers ~32 KB (minutes of samples) before writing, while
+    # players read the file as the transcode runs.
+    chain = (
+        f"fps=1,{download}{scale}cropdetect=skip=0,"
+        f"metadata=mode=print:direct=1:file={_quoted(path)}"
+    )
     # -filter:v, not -vf: callers find the main output's filters by "-vf".
     return ["-map", "0:v:0", "-filter:v", chain, "-f", "null", "-"]
 
@@ -153,17 +155,14 @@ def detected_crop(
     path: str,
     *,
     min_samples: int = 60,
-    window: int = 0,
     tail_bytes: int = 1 << 16,
 ) -> CropBox | None:
-    """The picture area a transcode's detections found, once it has sampled enough.
+    """The picture area a file's cumulative detections found, once it has sampled enough.
 
     Args:
         path: Detection file.
         min_samples: Samples (seconds of video) needed before the box is trusted;
             dark opening scenes understate the picture.
-        window: Samples a live channel's box spans, so it follows the channel; 0 reads
-            cumulative detections, whose last sample spans them all.
         tail_bytes: How much of the file's end is read.
 
     Returns:
@@ -173,13 +172,7 @@ def detected_crop(
     samples = _samples(path, tail_bytes=tail_bytes)
     if not samples or samples[-1][0] + 1 < min_samples:
         return None
-    pictures = [box for _, box in samples[-(window or 1) :] if box is not None]
-    if not pictures:
-        return None
-    seen = pictures[0]
-    for box in pictures[1:]:
-        seen = seen.union(box)
-    return seen
+    return samples[-1][1]
 
 
 def _samples(path: str, *, tail_bytes: int) -> list[tuple[int, CropBox | None]]:
