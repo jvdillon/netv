@@ -35,6 +35,7 @@ def _feed(
 
 def test_the_whole_frame_shows_until_a_shape_holds():
     assert CropTracker(width=1920, height=1080).picture == CropBox()
+    assert CropTracker(width=1920, height=1080).size == (1920, 1080)
     assert _tracker([_SCOPE, _SCOPE]).picture == CropBox()
     assert _tracker([_SCOPE] * 3).picture == _SCOPE_BOX
 
@@ -60,12 +61,26 @@ def test_a_shape_seen_before_or_the_whole_frame_returns_after_two_in_a_row():
         (0, 400, 1920, 200),  # A lit middle strip.
         (0, 100, 1920, 880),  # Centered, but 2.18:1 is no standard shape.
         (240, 140, 1440, 800),  # Bars on both axes at once.
-        (0, 0, 0, 0),  # All black.
+        (1920, 1080, -1918, -1078),  # All black, as cropdetect reports it.
     ],
 )
 def test_other_detections_change_nothing(dark: tuple[int, int, int, int]):
     tracker = _tracker([_SCOPE] * 3 + [dark] * 10)
     assert tracker.picture == _SCOPE_BOX
+
+
+def test_a_sliver_of_edge_is_no_bar():
+    """A standard-definition frame's two-pixel edges are no picture shape at all."""
+    tracker = CropTracker(width=720, height=480)
+    _feed(tracker, [(0, 2, 720, 476)] * 50)
+    assert tracker.picture == CropBox()
+
+
+def test_a_shape_centers_in_an_odd_sized_frame():
+    """The rounding of a frame with an odd row: the picture starts on a whole row."""
+    tracker = CropTracker(width=1920, height=1081)
+    _feed(tracker, [_SCOPE] * 3)
+    assert tracker.picture == CropBox(top=round(140 / 1081, 4), height=round(800 / 1081, 4))
 
 
 _SUNDANCE_BOX = CropBox(top=round(74 / 1080, 4), height=round(932 / 1080, 4))
@@ -81,6 +96,68 @@ def test_the_thinner_bar_is_both_bars():
     # Sundance TV's dark scenes of a 2.06:1 film: dark tops, dark right sides.
     dark = [(0, 118, 1920, 888), (0, 244, 1716, 762), (0, 130, 1920, 874)]
     assert _tracker(dark).picture == _SUNDANCE_BOX
+
+
+# MGM+ airs Inglourious Basterds at 2.36:1, between the 2.35 and 2.39 shapes.
+_UNLISTED = (0, 134, 1920, 812)
+_UNLISTED_BOX = CropBox(top=round(134 / 1080, 4), height=round(812 / 1080, 4))
+
+
+def test_an_unlisted_shape_shows_once_it_held_forty_seconds():
+    """dynamic-crop's fallback: a dark scene does not hold one box that long."""
+    assert _tracker([_UNLISTED] * 40).picture == CropBox()
+    tracker = _tracker([_UNLISTED] * 41)
+    assert tracker.picture == _UNLISTED_BOX
+    # Once seen, it returns like any shape seen before, however long it was away.
+    _feed(tracker, [_FULL] * 70 + [_UNLISTED] * 2, start=41)
+    assert tracker.picture == _UNLISTED_BOX
+
+
+def test_a_shape_seen_before_returns_without_a_new_hold():
+    tracker = _tracker([_SCOPE] * 3 + [_FLAT] * 3)
+    _feed(tracker, [_SCOPE] * 2, start=6)
+    assert tracker.picture == _SCOPE_BOX
+
+
+def test_an_unlisted_hold_counts_seconds_ten_apart_but_not_repeats():
+    """Ten seconds between keyframes is still the same stretch of stream."""
+    sparse = CropTracker(width=1920, height=1080)
+    for pts in (0, 10, 20, 30, 40):
+        sparse.feed(Detection(x=0, y=134, w=1920, h=812, pts=pts))
+    assert sparse.picture == _UNLISTED_BOX
+    # A detection repeating a timestamp is a jump, which restarts the hold.
+    repeated = _tracker([_UNLISTED] * 30)
+    _feed(repeated, [_UNLISTED] * 16, start=29)
+    assert repeated.picture == CropBox()
+
+
+def test_an_unlisted_hold_forgets_what_is_a_minute_old():
+    tracker = CropTracker(width=1920, height=1080)
+    for i, pts in enumerate(range(0, 80, 10)):
+        x, y, w, h = _UNLISTED if i % 2 else _dark(i)
+        tracker.feed(Detection(x=x, y=y, w=w, h=h, pts=pts))
+    # Its seconds at 10, 30, 50 and 70 made 40, but those at 10 are a minute old at 70.
+    assert tracker.picture == CropBox()
+
+
+def _dark(i: int) -> tuple[int, int, int, int]:
+    """A dark scene's box, a different one every second."""
+    return (0, 200 + 2 * (i % 50), 1920, 400)
+
+
+def test_an_unlisted_shape_holds_across_other_detections_within_a_minute():
+    # 40 s of it among 20 s of others.
+    crops = [_UNLISTED if i % 3 else _dark(i) for i in range(61)]
+    assert _tracker(crops).picture == _UNLISTED_BOX
+    # Spread over more than a minute, its oldest seconds no longer count.
+    assert _tracker([_dark(i) if i % 3 else _UNLISTED for i in range(120)]).picture == CropBox()
+
+
+@pytest.mark.parametrize("jump", [100.0, -100.0])
+def test_a_timestamp_jump_restarts_an_unlisted_hold(jump: float):
+    tracker = _tracker([_UNLISTED] * 30)
+    _feed(tracker, [_UNLISTED] * 30, start=30 + jump)
+    assert tracker.picture == CropBox()
 
 
 def test_a_stream_may_start_on_the_whole_frame():

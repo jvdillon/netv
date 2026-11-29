@@ -1220,7 +1220,7 @@ def test_upscale_playlist_follows_the_rendition_players_should_see(
     # keep requesting low.m3u8 and continue into it where the plain playlist ended.
     _publish_rendition(launcher.commands[0], "up", first=1)
     assert transcode._is_fast_live(session)
-    session["rendition"] = "up"
+    session.update(rendition="up", output="up")
     session["splice_low"] = plain
     spliced = client.get(playlist)
     assert spliced.status_code == 200

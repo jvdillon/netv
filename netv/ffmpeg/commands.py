@@ -280,8 +280,8 @@ def build_hls_ffmpeg_cmd(
         sr_segment_duration: HLS segment length when AI Upscale applies.
         vod_read_burst_sec: Seconds of a network VOD input read at full speed
             before reading holds to real time.
-        crop: Picture area to cut from ``media_info``'s frames (``encoder_crop``);
-            every segment of a session must share it, so it is never copied around.
+        crop: Picture area to cut from the probed frames (``encoder_crop``, or a live
+            channel's detected picture); it is never copied around.
         playlist: Output playlist name; its detections sit beside it.
         detect_bars: Whether a re-encode samples its frames for black bars.
 
@@ -289,7 +289,7 @@ def build_hls_ffmpeg_cmd(
         cmd: FFmpeg arguments.
 
     Raises:
-        ValueError: ``crop`` without ``media_info``'s frame size.
+        ValueError: ``crop`` without the probed frame size.
     """
     # Every decision below reads this one record, so no caller can pass some probed
     # facts and drop others. Only stream copy needs media_info: a ``source`` is re-encoded.
@@ -300,7 +300,7 @@ def build_hls_ffmpeg_cmd(
         allow_upscale=allow_upscale,
     )
     copy_audio = _can_copy_audio(probed, passthrough=audio_passthrough)
-    if crop is not None and (media_info is None or not media_info.width or not media_info.height):
+    if crop is not None and (probed is None or not probed.width or not probed.height):
         raise ValueError("Cropping needs the source's frame size.")
 
     # Full hardware pipeline if GPU supports the codec
@@ -337,8 +337,8 @@ def build_hls_ffmpeg_cmd(
     )
     crop_pixels = (
         None
-        if crop is None or media_info is None
-        else crop.pixels(media_info.width, media_info.height, interlaced=deinterlace)
+        if crop is None or probed is None
+        else crop.pixels(probed.width, probed.height, interlaced=deinterlace)
     )
 
     # Build component arg lists.

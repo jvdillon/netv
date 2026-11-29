@@ -492,6 +492,30 @@ def test_a_spliced_rendition_slides_its_window_and_counts_rolled_off_discontinui
     )
 
 
+def test_a_spliced_playlist_continues_through_another_switch(tmp_path: pathlib.Path):
+    """A second switch continues what clients were served, discontinuities counted."""
+    low = _rendition(tmp_path, "low", [10, 11], msn=5)
+    up = _rendition(tmp_path, "up", [12, 13], msn=0)
+    served = fast_start.splice_playlists(low, up, 0, list_size=1)
+    assert "#EXT-X-MEDIA-SEQUENCE:8\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n" in served
+    cut = _rendition(tmp_path, "up1", [14, 15, 16], msn=0)
+    assert fast_start.splice_point(str(tmp_path), served, cut) == 0
+    spliced = fast_start.splice_playlists(served, cut, 0, list_size=3)
+    assert spliced == (
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:9\n"
+        "#EXT-X-DISCONTINUITY-SEQUENCE:1\n"
+        "#EXT-X-DISCONTINUITY\n#EXTINF:1.000000,\nup1_000000.ts\n"
+        "#EXTINF:1.000000,\nup1_000001.ts\n#EXTINF:1.000000,\nup1_000002.ts\n"
+    )
+    rolled = fast_start.splice_playlists(served, cut, 0, list_size=2)
+    assert "#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n" in rolled
+
+
+def test_a_rendition_starts_where_its_first_segment_does(tmp_path: pathlib.Path):
+    assert fast_start.playlist_start_pts(str(tmp_path), _rendition(tmp_path, "low", [10], 0)) == 10
+    assert fast_start.playlist_start_pts(str(tmp_path), "#EXTM3U\n") is None
+
+
 def test_nothing_continues_before_the_upscaler_reaches_the_plain_end(tmp_path: pathlib.Path):
     low = _rendition(tmp_path, "low", [10, 11], msn=0)
     behind = _rendition(tmp_path, "up", [8, 9], msn=0)
@@ -852,6 +876,7 @@ def fast_session(
         bandwidth_saver=bandwidth_saver,
         audio_passthrough=False,
         dvr=False,
+        bars="hide",
     )
     return transcode.FastLiveSession(
         dir=str(directory),
@@ -1460,6 +1485,27 @@ def test_an_unprobed_worker_deinterlaces_and_scales_as_asked(deinterlace: bool):
     cmd = fast_start.encoder_command("/s", "software", "720p", deinterlace, allow_upscale=False)
     assert ("yadif" in cmd[cmd.index("-vf") + 1]) is deinterlace
     assert "scale=-2:min(ih\\,720)" in cmd[cmd.index("-vf") + 1]
+
+
+def test_a_worker_cuts_its_crop_into_a_picture_sized_frame():
+    """A letterboxed 720p channel's encoder outputs its 1280x540 picture, no bigger."""
+    source = MediaInfo(
+        video_codec="h264",
+        audio_codec="aac",
+        pix_fmt="yuv420p",
+        width=1280,
+        height=720,
+    )
+    cmd = fast_start.encoder_command(
+        "/s",
+        "software",
+        "1080p",
+        False,
+        allow_upscale=False,
+        source=source,
+        crop=CropBox(top=0.125, height=0.75),
+    )
+    assert "crop=1280:540:0:90,scale=1280:540" in cmd[cmd.index("-vf") + 1]
 
 
 @pytest.mark.parametrize("allow_upscale", [False, True])

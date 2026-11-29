@@ -599,6 +599,35 @@ test("a pillarboxed picture overflows the player sideways, centered", async () =
   assert.deepEqual(p.errors, []);
 });
 
+test("the viewer can show a session's black bars, and hide them again", async () => {
+  const p = await player({ crop: { left: 0, top: 0.125, width: 1, height: 0.75 } });
+  const item = p.elements.get("menu-bars");
+  const check = p.elements.get("bars-check");
+  // Offered once the server found bars, and checked while they are hidden.
+  assert.equal(item.classList.contains("hidden"), false);
+  assert.equal(check.textContent, "✓");
+  const cropped = cropStyle(p.video);
+  await item.emit("click");
+  assert.deepEqual(cropStyle(p.video), noCrop);
+  assert.equal(check.textContent, "");
+  // Later reports keep the whole frame for the rest of the session, restarts included.
+  await pollCrop(p);
+  assert.deepEqual(cropStyle(p.video), noCrop);
+  await p.elements.get("menu-restart").emit("click");
+  await flush();
+  assert.deepEqual(cropStyle(p.video), noCrop);
+  await item.emit("click");
+  assert.deepEqual(cropStyle(p.video), cropped);
+  assert.equal(check.textContent, "✓");
+  assert.deepEqual(p.errors, []);
+});
+
+test("a frame without bars offers nothing to hide", async () => {
+  const p = await player({ crop: { left: 0, top: 0, width: 1, height: 1 } });
+  assert.equal(p.elements.get("menu-bars").classList.contains("hidden"), true);
+  assert.deepEqual(p.errors, []);
+});
+
 test("a crop answer arriving after its session ended is dropped", async () => {
   let release;
   const gate = new Promise((resolve) => {

@@ -1761,6 +1761,36 @@ class TestSettings:
         assert resp.status_code == 200
         assert cache_module.load_server_settings()["live_dvr_mins"] == 999
 
+    @pytest.mark.parametrize(
+        ("live", "vod", "saved"),
+        [("show", "hide", ("show", "hide")), ("cut", "evil", ("cut", "cut"))],
+    )
+    def test_settings_transcode_saves_black_bar_choices(
+        self,
+        auth_client: TestClient,
+        live: str,
+        vod: str,
+        saved: tuple[str, str],
+    ):
+        resp = auth_client.post(
+            "/settings/transcode",
+            data={
+                "transcode_mode": "auto",
+                "transcode_hw": "software",
+                "bars_live": live,
+                "bars_vod": vod,
+            },
+        )
+        assert resp.status_code == 200
+        settings = cache_module.load_server_settings()
+        assert (settings["bars_live"], settings["bars_vod"]) == saved
+
+    def test_settings_page_shows_black_bar_choices(self, auth_client: TestClient):
+        resp = auth_client.get("/settings")
+        assert 'name="bars_live" value="hide" checked' in resp.text
+        assert 'name="bars_vod" value="cut" checked' in resp.text
+        assert 'name="bars_live" value="cut" \n' in resp.text
+
 
 class TestAddSource:
     """Tests for adding sources."""
@@ -2342,7 +2372,7 @@ class TestFastStartRoutes:
             # The upscaler caught up and took over, as _upgrade_to_upscale leaves it.
             upscaled = _write_segments(directory, [("up_1.ts", 12.0), ("up_2.ts", 14.0)])
             (directory / "up.m3u8").write_text(LOW_HEADER + upscaled)
-            session["rendition"] = "up"
+            session.update(rendition="up", output="up")
             session["splice_low"] = (directory / "low.m3u8").read_text()
 
         # Clients keep requesting low.m3u8 across the switch.

@@ -239,6 +239,16 @@ class TestSettings:
         )
         assert settings["probe_movies"] is True
         assert settings["live_dvr_mins"] == 120
+        # Live bars hide in the player; a movie's are cut from its pixels.
+        assert (settings["bars_live"], settings["bars_vod"]) == ("hide", "cut")
+
+    @pytest.mark.parametrize(
+        ("value", "mode"),
+        # An unknown choice removes the bars.
+        [("show", "show"), ("hide", "hide"), ("cut", "cut"), ("evil", "cut")],
+    )
+    def test_a_bars_choice_is_one_of_the_three(self, value: str, mode: str):
+        assert cache.bars_mode(value) == mode
 
     def test_save_and_load_settings(self):
         settings = cache.load_server_settings()

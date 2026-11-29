@@ -174,6 +174,20 @@ class LiveRecoveryPolicy:
             if now - attempt < self.restart_window_seconds
         )
 
+    def hold(self, action: str) -> tuple[LiveRecoveryPolicy, bool]:
+        """Claim ``action`` for a deliberate restart, which spends no budget.
+
+        Args:
+            action: Restart action, such as ``"pipeline"``.
+
+        Returns:
+            policy: The policy with ``action`` pending until ``finish_restart``.
+            held: Whether it was free to claim.
+        """
+        if action in self.pending:
+            return self, False
+        return replace(self, pending=self.pending | {action}), True
+
     def finish_restart(self, action: str) -> LiveRecoveryPolicy:
         return replace(self, pending=self.pending - {action})
 

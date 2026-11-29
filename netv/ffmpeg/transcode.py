@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import functools
 import io
+import itertools
 import json
 import logging
 import math
@@ -38,6 +39,7 @@ from treekle import json_loads
 
 from netv import proxy
 from netv.cache import (
+    BarsMode,
     HwAccel,
     ServerSettings,
     get_user_agent,
@@ -70,6 +72,7 @@ from netv.ffmpeg.fast_start import (
     live_buffer_durations,
     master_playlist,
     playlist_end_pts,
+    playlist_start_pts,
     ready_bitrate,
     recorder_command,
     remux_command,
@@ -191,7 +194,8 @@ class TranscodeSession(TypedDict, total=False):
     watchdog_task: asyncio.Task[None]
     watchdog_recovering: str
     pipeline_restart_log_at: float
-    # The crop every ffmpeg of a VOD session cuts, so its segments share a frame size.
+    # The crop every ffmpeg of a VOD session cuts, so its segments share a frame size;
+    # for a cut live channel, the crop its current worker cuts.
     crop: CropBox
     # A live session's black-bar verdicts, from its detector: the picture players show.
     crop_tracker: CropTracker
@@ -212,6 +216,8 @@ class _FastLivePlan:
     # Whether the client can play Dolby audio, not whether this source has it.
     audio_passthrough: bool
     dvr: bool
+    # "show" runs no bar detector; players hide the bars it finds otherwise.
+    bars: BarsMode
 
     def relay(self) -> Relay:
         """A relay opening the session's one upstream connection."""
@@ -228,7 +234,9 @@ class _FastLivePlan:
         *,
         restarting: bool,
         rendition: Rendition = "low",
+        output: str | None = None,
         grid_offset: float = 0.0,
+        crop: CropBox | None = None,
     ) -> tuple[list[str], str]:
         """Choose the worker for ``source``: a stream copy when every client plays it.
 
@@ -237,22 +245,26 @@ class _FastLivePlan:
             source: Probed source facts, or None when unknown.
             restarting: Append to the rendition an earlier worker published.
             rendition: "low" starts at once; "up" applies AI Upscale where available.
+            output: Name of the playlist it writes, without ".m3u8"; the rendition's.
             grid_offset: Source time of the worker's first frame, modulo one second.
+            crop: Picture area to cut from ``source``'s frames, or None for all of them.
 
         Returns:
             cmd: FFmpeg arguments reading the relay from stdin.
             role: "remux", "encoder", or "upscale", for logs.
         """
         upscale = rendition == "up"
+        output = output or rendition
         # A DVR session needs only server-side retention, so a source every client
-        # plays is copied rather than re-encoded.
+        # plays is copied rather than re-encoded; a copy keeps every pixel.
         if (
             not upscale
             and not self.bandwidth_saver
             and self.dvr
+            and crop is None
             and can_remux_live(source, self.resolution, audio_passthrough=self.audio_passthrough)
         ):
-            return remux_command(directory, restarting=restarting), "remux"
+            return remux_command(directory, restarting=restarting, output=output), "remux"
         cmd = encoder_command(
             directory,
             self.hw,
@@ -262,8 +274,9 @@ class _FastLivePlan:
             source=source,
             audio_passthrough=self.audio_passthrough,
             restarting=restarting,
-            rendition=rendition,
+            rendition=output,
             grid_offset=grid_offset,
+            crop=crop,
         )
         return cmd, "upscale" if upscale else "encoder"
 
@@ -294,9 +307,12 @@ class FastLiveSession(TranscodeSession):
     master_audio_bitrate: NotRequired[int]
     # The rendition low.m3u8 serves: "up" once the AI Upscale worker caught up.
     rendition: NotRequired[Rendition]
-    # The plain playlist as last served, which the upscaled one continues.
+    # The playlist the current worker writes, without ".m3u8": each worker switched
+    # to, for AI Upscale or a new picture shape, writes its own. "low" until then.
+    output: NotRequired[str]
+    # The live playlist as served at the last switch, which the new worker continues.
     splice_low: NotRequired[str]
-    # The upscaled media sequence number that continues it, once known.
+    # The new worker's media sequence number that continues it, once known.
     splice_point: NotRequired[int]
 
 
@@ -1257,6 +1273,10 @@ def crop_view(session_id: str, username: str) -> CropBox | None:
             min_samples=5,
         )
         return None if seen is None else seen.within(session.get("crop", CropBox()))
+    # A cut channel's frames are all picture once re-encoded; until then, playing
+    # frames sized before a change would be cropped by the new shape.
+    if _is_fast_live(session) and session["plan"].bars == "cut":
+        return None
     tracker = session.get("crop_tracker")
     return None if tracker is None else tracker.picture
 
@@ -1313,9 +1333,7 @@ async def seek_transcode(
         raise fastapi.HTTPException(400, "Seek an archive by opening it at the desired start time")
 
     settings = get_settings()
-    hw = settings["transcode_hw"]
-    max_resolution = settings.get("max_resolution", "1080p")
-    quality = settings.get("quality", "high")
+    encoding = _vod_encoding(settings)
     seg_duration = get_hls_segment_duration()
     segment_num = int(seek_time / seg_duration)
 
@@ -1374,8 +1392,8 @@ async def seek_transcode(
         do_probe = settings["probe_series"]
     else:
         do_probe = settings["probe_movies"]
-    if do_probe or info.crop is not None:
-        media_info = _user_audio(
+    media_info = (
+        _user_audio(
             (
                 await asyncio.to_thread(
                     functools.partial(
@@ -1389,19 +1407,10 @@ async def seek_transcode(
             )[0],
             info.username,
         )
-    else:
-        media_info = None
-
-    subtitles: list[SubtitleStream] = []
-    for s in info.subtitles:
-        if not isinstance(s, int):
-            subtitles.append(
-                SubtitleStream(
-                    index=s["index"],
-                    lang=s.get("lang", "und"),
-                    name=s.get("name", "Unknown"),
-                ),
-            )
+        if do_probe or info.crop is not None
+        else None
+    )
+    subtitles = _subtitle_streams(info.subtitles)
 
     try:
         _write_empty_caption_playlists(info.output_dir, len(subtitles))
@@ -1410,18 +1419,18 @@ async def seek_transcode(
 
     cmd = build_hls_ffmpeg_cmd(
         url,
-        hw,
+        encoding.hw,
         info.output_dir,
         True,
         subtitles or None,
         media_info,
-        max_resolution,
-        quality,
+        encoding.max_resolution,
+        encoding.quality,
         get_user_agent(),
-        None,
         audio_passthrough=info.audio_passthrough,
         input_args=proxy.ffmpeg_input_args(url, info.source_id),
         crop=info.crop,
+        detect_bars=encoding.detects_bars,
     )
     i_idx = cmd.index("-i")
     cmd.insert(i_idx, str(seek_time))
@@ -1430,8 +1439,7 @@ async def seek_transcode(
     main_output_idx = cmd.index("-max_delay")
     cmd.insert(main_output_idx, str(-seek_time))
     cmd.insert(main_output_idx, "-output_ts_offset")
-    # Before the playlist path: ffmpeg ignores options after its last output.
-    cmd[-1:-1] = ["-start_number", str(segment_num)]
+    cmd = _before_output(cmd, "-start_number", str(segment_num))
 
     log.info(
         "Seek transcode %s to %.1fs (seg %d): %s",
@@ -1586,7 +1594,7 @@ def playlist_file(session: TranscodeSession) -> str:
     """The playlist file a session's clients read: stream.m3u8, or its live rendition's."""
     if not _is_fast_live(session):
         return "stream.m3u8"
-    return f"{session.get('rendition', 'low')}.m3u8"
+    return f"{session.get('output', 'low')}.m3u8"
 
 
 async def wait_for_segment(
@@ -2150,10 +2158,8 @@ def _get_existing_session(url: str) -> _ExistingSession | None:
 async def _handle_existing_vod_session(
     existing_id: str,
     url: str,
-    hw: HwAccel,
+    encoding: _VodEncoding,
     do_probe: bool,
-    max_resolution: str = "1080p",
-    quality: str = "high",
     *,
     reuse_wait_timeout_sec: float = 15.0,
     resume_wait_timeout_sec: float = 10.0,
@@ -2175,7 +2181,6 @@ async def _handle_existing_vod_session(
         await _wait_for_playlist(
             playlist_path,
             snap.process,
-            min_segments=1,
             timeout_sec=reuse_wait_timeout_sec,
             sleep=sleep,
         )
@@ -2231,26 +2236,25 @@ async def _handle_existing_vod_session(
     )
     cmd = build_hls_ffmpeg_cmd(
         url,
-        hw,
+        encoding.hw,
         snap.output_dir,
         True,
         None,
         media_info,
-        max_resolution,
-        quality,
+        encoding.max_resolution,
+        encoding.quality,
         get_user_agent(),
-        None,
         audio_passthrough=snap.audio_passthrough,
         input_args=proxy.ffmpeg_input_args(url, snap.source_id),
         crop=snap.crop,
+        detect_bars=encoding.detects_bars,
     )
 
     i_idx = cmd.index("-i")
     cmd.insert(i_idx, str(hls_duration))
     cmd.insert(i_idx, "-ss")
     cmd[cmd.index("-hls_flags") + 1] += "+append_list"
-    # Before the playlist path: ffmpeg ignores options after its last output.
-    cmd[-1:-1] = ["-start_number", str(len(segments))]
+    cmd = _before_output(cmd, "-start_number", str(len(segments)))
 
     process = await _launch_ffmpeg(cmd)
     if not _update_session_process(existing_id, process):
@@ -2273,7 +2277,6 @@ async def _handle_existing_vod_session(
     await _wait_for_playlist(
         playlist_path,
         process,
-        min_segments=1,
         timeout_sec=resume_wait_timeout_sec,
         sleep=sleep,
     )
@@ -2290,16 +2293,53 @@ async def _try_reuse_session(
     return await _handle_existing_vod_session(
         existing_id,
         url,
-        settings["transcode_hw"],
+        _vod_encoding(settings),
         _probe_enabled(settings, content_type),
-        settings.get("max_resolution", "1080p"),
-        settings.get("quality", "high"),
     )
 
 
 def _probe_enabled(settings: ServerSettings, content_type: VodType) -> bool:
     """Whether settings ask for probing ``content_type``."""
     return settings["probe_movies"] if content_type == "movie" else settings["probe_series"]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class _VodEncoding:
+    """How a VOD session's ffmpegs encode: its start, seeks, and resumes alike."""
+
+    hw: HwAccel
+    max_resolution: str
+    quality: str
+    bars: BarsMode
+
+    @property
+    def detects_bars(self) -> bool:
+        return self.bars != "show"
+
+
+def _vod_encoding(settings: ServerSettings) -> _VodEncoding:
+    """The encoding the server settings ask of VOD transcodes."""
+    return _VodEncoding(
+        hw=settings["transcode_hw"],
+        max_resolution=settings.get("max_resolution", "1080p"),
+        quality=settings.get("quality", "high"),
+        bars=settings["bars_vod"],
+    )
+
+
+def _subtitle_streams(stored: Sequence[StoredSubtitle | int]) -> list[SubtitleStream]:
+    """A session's stored subtitles as probed streams; bare indices are skipped."""
+    return [
+        SubtitleStream(index=s["index"], lang=s.get("lang", "und"), name=s.get("name", "Unknown"))
+        for s in stored
+        if not isinstance(s, int)
+    ]
+
+
+def _before_output(command: Sequence[str], *options: str) -> list[str]:
+    """``command`` with ``options`` before its last output: ffmpeg ignores later ones."""
+    *head, output = command
+    return [*head, *options, output]
 
 
 async def _do_start_transcode(
@@ -2326,9 +2366,7 @@ async def _do_start_transcode(
     url = await asyncio.to_thread(resolve_hls_master_playlist, url, source_id)
 
     settings = get_settings()
-    hw = settings["transcode_hw"]
-    max_resolution = settings.get("max_resolution", "1080p")
-    quality = settings.get("quality", "high")
+    encoding = _vod_encoding(settings)
     do_probe = _probe_enabled(settings, content_type)
 
     media_info: MediaInfo | None = None
@@ -2381,22 +2419,27 @@ async def _do_start_transcode(
     )
     playlist_path = pathlib.Path(output_dir) / "stream.m3u8"
     # Decided once: every later ffmpeg of the session cuts the same crop.
-    crop = encoder_crop(media_info, max_resolution, allow_upscale=not is_archive)
+    crop = (
+        encoder_crop(media_info, encoding.max_resolution, allow_upscale=not is_archive)
+        if encoding.bars == "cut"
+        else None
+    )
     cmd = build_hls_ffmpeg_cmd(
         url,
-        hw,
+        encoding.hw,
         output_dir,
         True,
         subtitles,
         media_info,
-        max_resolution,
-        quality,
+        encoding.max_resolution,
+        encoding.quality,
         get_user_agent(),
         deinterlace_fallback,
         allow_upscale=not is_archive,
         audio_passthrough=audio_passthrough,
         input_args=proxy.ffmpeg_input_args(url, source_id),
         crop=crop,
+        detect_bars=encoding.detects_bars,
     )
     passthrough_used = uses_audio_passthrough(media_info, audio_passthrough)
     if old_seek_offset > 0:
@@ -2415,7 +2458,7 @@ async def _do_start_transcode(
     total_duration = 0.0 if media_info is None else media_info.duration
     log.info("Starting transcode session %s: %s", session_id, " ".join(cmd))
     try:
-        caption_master = _write_caption_master(output_dir, sub_info, max_resolution)
+        caption_master = _write_caption_master(output_dir, sub_info, encoding.max_resolution)
         process = await _launch_ffmpeg(cmd)
     except OSError as error:
         shutil.rmtree(output_dir)
@@ -2573,9 +2616,7 @@ def _playlist_segments(path: pathlib.Path) -> set[str]:
 def _prepare_encoder_restart(command: list[str], previous_segments: set[str]) -> list[str]:
     if previous_segments or "-hls_start_number_source" in command:
         return command
-    command = list(command)
-    command[-1:-1] = ["-hls_start_number_source", "epoch_us"]
-    return command
+    return _before_output(command, "-hls_start_number_source", "epoch_us")
 
 
 async def _wait_for_fresh_fast_playlist(
@@ -2664,24 +2705,20 @@ def _publish(path: pathlib.Path, content: str) -> None:
     temporary.replace(path)
 
 
-async def _restart_fast_pipeline(
+async def _replace_worker(
     session_id: str,
     session: FastLiveSession,
-    stalled_stage: str,
+    *,
+    reconnect: bool,
 ) -> None:
-    """Replace the session's worker; a stalled input also reconnects the relay."""
-    recovery = session["live_recovery"]
-    reconnect = stalled_stage == "input"
-    replacement: ManagedProcess | None = None
-    success = False
+    """Stop the session's worker and append a new one's output after a discontinuity."""
+    replacement: ManagedProcess | None = None  # pragma: no mutate[truthiness]
     try:
         with _transcode_lock:
-            if _transcode_sessions.get(session_id) is not session:
-                return
+            _require_current(session_id, session)
             old_process = session.get("process")
             old_subscription = session.get("subscription")
             session["process"] = _DeadProcess()
-            session["watchdog_recovering"] = stalled_stage
         if old_subscription is not None:
             old_subscription.cancel()
         await _terminate_process(old_process)
@@ -2693,30 +2730,49 @@ async def _restart_fast_pipeline(
                 session["relay"] = stream
             await stream.start()
 
-        low_playlist = pathlib.Path(session["dir"]) / playlist_file(session)
-        low_marker = _playlist_marker(low_playlist)
-        low_segments = _playlist_segments(low_playlist)
+        playlist = pathlib.Path(session["dir"]) / playlist_file(session)
+        segments = _playlist_segments(playlist)
         replacement = await _launch_worker(
             session_id,
             session,
             fresh_relay=reconnect,
-            previous_segments=low_segments,
+            previous_segments=segments,
         )
+        # New segments are a new playlist: no older marker to compare.
         if not await _wait_for_fresh_fast_playlist(
             session["dir"],
-            low_playlist.name,
+            playlist.name,
             replacement,
-            low_marker,
-            previous_segments=low_segments,
+            None,
+            previous_segments=segments,
         ):
             raise TimeoutError("low output did not become ready")
+    except BaseException:
+        with _transcode_lock:
+            if session.get("process") is replacement:
+                session["process"] = _DeadProcess()
+        await _terminate_process(replacement)
+        raise
 
+
+async def _restart_fast_pipeline(
+    session_id: str,
+    session: FastLiveSession,
+    stalled_stage: str,
+) -> None:
+    """Replace the session's worker; a stalled input also reconnects the relay."""
+    recovery = session["live_recovery"]
+    try:
+        with _transcode_lock:
+            if _transcode_sessions.get(session_id) is not session:
+                return
+            session["watchdog_recovering"] = stalled_stage
+        await _replace_worker(session_id, session, reconnect=stalled_stage == "input")
         with _transcode_lock:
             _require_current(session_id, session)
             session["playlist_generation"] = session.get("playlist_generation", 0) + 1
             recovery = recovery.reset_pipeline()
             session["live_recovery"] = recovery
-        success = True
         log.warning(
             "Live watchdog %s recovered pipeline generation %d after %s stalled",
             session_id,
@@ -2732,18 +2788,69 @@ async def _restart_fast_pipeline(
             stalled_stage,
         )
     finally:
-        if not success:
-            with _transcode_lock:
-                if (
-                    _transcode_sessions.get(session_id) is session
-                    and session.get("process") is replacement
-                ):
-                    session["process"] = _DeadProcess()
-            await _terminate_process(replacement)
         with _transcode_lock:
             if _transcode_sessions.get(session_id) is session:
                 session["live_recovery"] = recovery.finish_restart("pipeline")
                 session.pop("watchdog_recovering", None)
+
+
+def _cutter(session: FastLiveSession) -> CropTracker | None:
+    """The tracker whose picture a cut channel's worker cuts; None to cut nothing."""
+    tracker = session.get("crop_tracker")
+    if session["plan"].bars != "cut" or tracker is None or tracker.picture.is_full:
+        return None
+    return tracker
+
+
+# The size is the detector's: some H.264 channels send their parameter sets seconds
+# into the stream, after the keyframe a worker's sample starts at.
+def _cut(
+    session: FastLiveSession,
+    source: MediaInfo | None,
+) -> tuple[CropBox | None, MediaInfo | None]:
+    """The picture a worker of ``source`` cuts, and ``source`` sized to cut it from."""
+    cutter = _cutter(session)
+    if cutter is None or source is None:
+        return None, source
+    width, height = cutter.size
+    return cutter.picture, replace(source, width=width, height=height)
+
+
+def _set_crop(session: FastLiveSession, crop: CropBox | None) -> None:
+    """Record the picture the session's worker now cuts; the caller holds the lock."""
+    if crop is None:
+        session.pop("crop", None)
+    else:
+        session["crop"] = crop
+
+
+async def _recut(session_id: str, session: FastLiveSession) -> None:
+    """Re-encode the session at its channel's new picture; the caller held the pipeline."""
+    try:
+        if await _switch_worker(
+            session_id,
+            session,
+            session.get("audio_info"),
+            rendition=session.get("rendition", "low"),
+        ):
+            log.info(
+                "Fast-start session %s cut its picture to %s",
+                session_id,
+                session.get("crop") or "the whole frame",
+            )
+        else:
+            log.warning(
+                "Fast-start session %s could not cut its picture: its worker fell behind",
+                session_id,
+            )
+    except KeyError:
+        return
+    except OSError as error:
+        log.warning("Fast-start session %s could not cut its picture: %s", session_id, error)
+    finally:
+        with _transcode_lock:
+            if _transcode_sessions.get(session_id) is session:
+                session["live_recovery"] = session["live_recovery"].finish_restart("pipeline")
 
 
 # A fresh relay may start on a new source clock, so its segments need a new origin;
@@ -3073,6 +3180,7 @@ async def _start_fast_live(
             bandwidth_saver=bandwidth_saver,
             audio_passthrough=audio_passthrough,
             dvr=settings["live_dvr_mins"] > 0,
+            bars=settings["bars_live"],
         )
         session: FastLiveSession = {
             "dir": directory,
@@ -3193,12 +3301,16 @@ async def _launch_worker(
         history = stream.history()
         origin_time = stream.stats.first_byte_at or time.time()
         await _restart_session_clock(session_id, session, first_video_pts(history), origin_time)
+    # A source unprobed cannot be cut; the detector's next keyframe tries again.
+    crop, cut_from = _cut(session, source)
     cmd, role = plan.worker(
         session["dir"],
-        source,
+        cut_from,
         restarting=previous_segments is not None,
         rendition=session.get("rendition", "low"),
+        output=session.get("output"),
         grid_offset=_grid_offset(sample),
+        crop=crop,
     )
     if previous_segments is not None:
         cmd = _prepare_encoder_restart(cmd, previous_segments)
@@ -3217,12 +3329,13 @@ async def _launch_worker(
                 process.stdin,
                 replay=_since(stream, sample, received),
             )
+            _set_crop(session, crop)
             session["audio_info"] = source
             session["audio_passthrough"] = uses_audio_passthrough(source, plan.audio_passthrough)
             session["master_audio_bitrate"] = surround_audio_bitrate(source, plan.audio_passthrough)
         _spawn_background_task(_monitor_fast_process(process, role, session_id))
         # Each relay gets a detector: a reconnect's new relay ends the old one's input.
-        if fresh_relay:
+        if fresh_relay and plan.bars != "show":
             _spawn_background_task(_launch_detector(session_id, session))
         if previous_segments is None and plan.upscales(source):
             _spawn_background_task(_upgrade_to_upscale(session_id, session, source))
@@ -3278,7 +3391,11 @@ async def _launch_detector(
     )
     if process.stdin is None:
         raise ValueError("Expected process.stdin is not None.")
-    tracker = CropTracker(width=source.width, height=source.height)
+    # A reconnected relay's detector keeps the picture found, which a cut channel's
+    # worker already cuts.
+    tracker = session.get("crop_tracker")
+    if tracker is None or tracker.size != (source.width, source.height):
+        tracker = CropTracker(width=source.width, height=source.height)
     with _transcode_lock:
         current = _transcode_sessions.get(session_id) is session
         if current:
@@ -3293,17 +3410,36 @@ async def _launch_detector(
         await _terminate_process(process)
         return
     _spawn_background_task(_monitor_fast_process(process, "bar detector", session_id))
-    _spawn_background_task(_follow_detections(process, tracker))
+    _spawn_background_task(_follow_detections(session_id, session, process, tracker))
 
 
-async def _follow_detections(process: asyncio.subprocess.Process, tracker: CropTracker) -> None:
-    """Feed the detector's detections to ``tracker`` until it exits."""
+async def _follow_detections(
+    session_id: str,
+    session: FastLiveSession,
+    process: asyncio.subprocess.Process,
+    tracker: CropTracker,
+) -> None:
+    """Feed the detector's detections to ``tracker`` until it exits; re-cut on a change."""
     if process.stdout is None:
         raise ValueError("Expected process.stdout is not None.")
     reader = DetectionReader()
     while line := await process.stdout.readline():
-        if (detection := reader.feed(line)) is not None:
-            tracker.feed(detection)
+        if (detection := reader.feed(line)) is None:
+            continue
+        tracker.feed(detection)
+        with _transcode_lock:
+            if _transcode_sessions.get(session_id) is not session:
+                return
+            cutter = _cutter(session)
+            if (None if cutter is None else cutter.picture) == session.get("crop"):
+                continue
+            # A replacement already under way, the watchdog's or a cut, cuts the
+            # picture current when it launches; the next keyframe checks again.
+            recovery, held = session["live_recovery"].hold("pipeline")
+            if not held:
+                continue
+            session["live_recovery"] = recovery
+        _spawn_background_task(_recut(session_id, session))
 
 
 def _grid_offset(replay: bytes) -> float:
@@ -3357,48 +3493,8 @@ async def _upgrade_to_upscale(
     source: MediaInfo | None,
 ) -> None:
     """Run the AI Upscale worker beside the fast one; serve it once it has caught up."""
-    stream = session["relay"]
-    history = stream.history()
-    replay, received = keyframe_replay(history) or history, stream.stats.bytes_received
-    cmd, role = session["plan"].worker(
-        session["dir"],
-        source,
-        restarting=False,
-        rendition="up",
-        grid_offset=_grid_offset(replay),
-    )
-    process = await _launch_ffmpeg(cmd, stdin=asyncio.subprocess.PIPE)
-    directory = session["dir"]
-    subscription: Subscription | None = None
-    switched = False
     try:
-        if process.stdin is None:
-            raise ValueError("Expected process.stdin is not None.")
-        subscription = stream.subscribe(process.stdin, replay=_since(stream, replay, received))
-        _spawn_background_task(_monitor_fast_process(process, role, session_id))
-        if await _wait_for_fresh_fast_playlist(
-            directory,
-            "up.m3u8",
-            process,
-            None,
-        ) and await _caught_up(directory, process):
-            # Snapshot the plain playlist before stopping its worker: a stopped worker
-            # flushes a short last segment, and published sequence numbers stay fixed.
-            low_path = pathlib.Path(directory) / "low.m3u8"
-            with _transcode_lock:
-                _require_current(session_id, session)
-                fast_process, fast_subscription = session["process"], session.get("subscription")
-                session.update(
-                    process=process,
-                    subscription=subscription,
-                    rendition="up",
-                    splice_low=low_path.read_text(),
-                    playlist_generation=session.get("playlist_generation", 0) + 1,
-                )
-            switched = True
-            if fast_subscription is not None:
-                fast_subscription.cancel()
-            await _terminate_process(fast_process)
+        if await _switch_worker(session_id, session, source, rendition="up"):
             log.info("Fast-start session %s switched to its AI Upscale rendition", session_id)
         else:
             log.warning(
@@ -3407,6 +3503,69 @@ async def _upgrade_to_upscale(
             )
     except KeyError:
         log.info("Fast-start session %s ended before AI Upscale caught up", session_id)
+
+
+# The new worker starts at the relay's last keyframe, which can be seconds past where
+# the old one's output has got to; a switch waits until the two overlap, so the old
+# playlist ends where a new segment starts, on the shared keyframe grid.
+# Serve its playlist from where the old ends.
+async def _switch_worker(
+    session_id: str,
+    session: FastLiveSession,
+    source: MediaInfo | None,
+    *,
+    rendition: Rendition,
+) -> bool:
+    """Run a new worker beside the session's."""
+    stream = session["relay"]
+    directory = session["dir"]
+    history = stream.history()
+    replay, received = keyframe_replay(history) or history, stream.stats.bytes_received
+    crop, cut_from = _cut(session, source)
+    output = _new_output(directory, rendition)
+    cmd, role = session["plan"].worker(
+        directory,
+        cut_from,
+        restarting=False,  # pragma: no mutate[truthiness]
+        rendition=rendition,
+        output=output,
+        grid_offset=_grid_offset(replay),
+        crop=crop,
+    )
+    process = await _launch_ffmpeg(cmd, stdin=asyncio.subprocess.PIPE)
+    subscription: Subscription | None = None
+    switched = False  # pragma: no mutate[truthiness]
+    try:
+        if process.stdin is None:
+            raise ValueError("Expected process.stdin is not None.")
+        subscription = stream.subscribe(process.stdin, replay=_since(stream, replay, received))
+        _spawn_background_task(_monitor_fast_process(process, role, session_id))
+        if not (
+            await _wait_for_fresh_fast_playlist(directory, f"{output}.m3u8", process, None)
+            and await _caught_up(directory, playlist_file(session), f"{output}.m3u8", process)
+        ):
+            return False
+        # Snapshot what clients are served before stopping the old worker: a stopped
+        # worker flushes a short last segment, and published sequence numbers stay fixed.
+        served = live_playlist(session_id)
+        with _transcode_lock:
+            _require_current(session_id, session)
+            old_process, old_subscription = session["process"], session.get("subscription")
+            session.update(
+                process=process,
+                subscription=subscription,
+                rendition=rendition,
+                output=output,
+                splice_low=served or "",
+                playlist_generation=session.get("playlist_generation", 0) + 1,
+            )
+            session.pop("splice_point", None)
+            _set_crop(session, crop)
+        switched = True
+        if old_subscription is not None:
+            old_subscription.cancel()
+        await _terminate_process(old_process)
+        return True
     finally:
         if not switched:
             if subscription is not None:
@@ -3414,23 +3573,38 @@ async def _upgrade_to_upscale(
             await _terminate_process(process)
 
 
+def _new_output(directory: str, rendition: Rendition) -> str:
+    """A playlist name no worker of the session wrote: the rendition's, then numbered."""
+    names = (f"{rendition}{n or ''}" for n in itertools.count())
+    return next(name for name in names if not (pathlib.Path(directory) / f"{name}.m3u8").exists())
+
+
 async def _caught_up(
     directory: str,
+    old: str,
+    new: str,
     process: ManagedProcess,
     *,
     timeout_sec: float = 30.0,
     poll_interval_sec: float = 0.2,
     sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
 ) -> bool:
-    """Wait until the upscaled rendition reaches where the plain one has got to."""
+    """Wait until the new worker's playlist ``new`` overlaps the end of ``old``."""
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline and process.returncode is None:
-        texts = [
+        old_text, new_text = [
             await asyncio.to_thread((pathlib.Path(directory) / name).read_text)
-            for name in ("low.m3u8", "up.m3u8")
+            for name in (old, new)
         ]
-        low_end, up_end = (playlist_end_pts(directory, text) for text in texts)
-        if low_end is not None and up_end is not None and up_end >= low_end:
+        old_end = playlist_end_pts(directory, old_text)
+        new_start = playlist_start_pts(directory, new_text)
+        new_end = playlist_end_pts(directory, new_text)
+        if (
+            old_end is not None
+            and new_start is not None
+            and new_end is not None
+            and new_start <= old_end <= new_end
+        ):
             return True
         await sleep(poll_interval_sec)
     return False

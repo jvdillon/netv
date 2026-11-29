@@ -635,6 +635,22 @@
         </div>
         <p class="text-xs text-gray-400 mt-1">{% if sr_available %}AI upscaling via TensorRT (requires NVIDIA GPU). Upscales to max resolution then scales down.{% else %}Not available - run <code class="bg-gray-700 px-1 rounded">tools/install-ai_upscale.sh</code> to install{% endif %}</p>
       </div>
+      <div id="black-bars">
+        <label class="block text-sm font-medium mb-2">Black Bars</label>
+        {% for kind, label, chosen in [('live', 'Live TV', bars_live), ('vod', 'Movies &amp; Series', bars_vod)] %}
+        <div class="flex gap-4 flex-wrap items-center mb-1">
+          <span class="text-sm w-32">{{ label | safe }}</span>
+          {% for value, name in [('show', 'Show'), ('hide', 'Hide in player'), ('cut', 'Cut on server')] %}
+          <label class="flex items-center gap-2 text-sm">
+            <input type="radio" name="bars_{{ kind }}" value="{{ value }}" {% if chosen == value %}checked{% endif %}
+                   class="setting-input w-4 h-4 bg-gray-700 border-gray-600 text-blue-500 focus:ring-blue-500">
+            <span>{{ name }}</span>
+          </label>
+          {% endfor %}
+        </div>
+        {% endfor %}
+        <p class="text-xs text-gray-400 mt-1">Hide in player: the web player crops the bars; casting and other apps still show them. Cut on server: the transcode removes them, for every client; a live channel restarts its encoder, a brief skip, whenever its picture shape changes.</p>
+      </div>
       <div>
         <label class="block text-sm font-medium mb-2">VOD Transcode Cache (minutes)</label>
         <input type="number" name="vod_transcode_cache_mins" value="{{ vod_transcode_cache_mins }}"

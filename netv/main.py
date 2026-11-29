@@ -2394,6 +2394,8 @@ async def settings_page(request: Request, user: Annotated[TokenClaims, Depends(r
             "probe_live": server_settings["probe_live"],
             "probe_movies": server_settings["probe_movies"],
             "probe_series": server_settings["probe_series"],
+            "bars_live": server_settings["bars_live"],
+            "bars_vod": server_settings["bars_vod"],
             "user_agent_preset": server_settings["user_agent_preset"],
             "user_agent_custom": server_settings["user_agent_custom"],
             "available_encoders": AVAILABLE_ENCODERS,
@@ -3203,6 +3205,8 @@ async def settings_transcode(
     probe_movies: Annotated[str | None, Form()] = None,
     probe_series: Annotated[str | None, Form()] = None,
     sr_model: Annotated[str, Form()] = "",
+    bars_live: Annotated[str, Form()] = "hide",
+    bars_vod: Annotated[str, Form()] = "cut",
 ):
     del user
     settings = load_server_settings()
@@ -3219,6 +3223,8 @@ async def settings_transcode(
     settings["probe_live"] = probe_live == "on"
     settings["probe_movies"] = probe_movies == "on"
     settings["probe_series"] = probe_series == "on"
+    settings["bars_live"] = cache.bars_mode(bars_live)
+    settings["bars_vod"] = cache.bars_mode(bars_vod)
     save_server_settings(settings)
     return {"ok": True}
 

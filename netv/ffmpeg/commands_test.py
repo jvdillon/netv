@@ -1498,6 +1498,8 @@ def _server_settings() -> ServerSettings:
         "sources": [],
         "user_agent_preset": "tivimate",
         "user_agent_custom": "",
+        "bars_live": "hide",
+        "bars_vod": "cut",
     }
 
 
@@ -2329,6 +2331,18 @@ class TestCrop:
     def test_a_crop_re_encodes_a_source_that_would_be_copied(self):
         """Every segment of a cropped session has the same frame size."""
         cmd = _cropped(_letterboxed(video_codec="h264"))
+        assert _vf(cmd).startswith("fps=source_fps,crop=1920:800:0:140,")
+
+    def test_a_live_relay_is_cut_by_its_sampled_frame_size(self):
+        """A live worker has no media_info; its keyframe sample sizes the crop."""
+        cmd = build_hls_ffmpeg_cmd(
+            "pipe:0",
+            "software",
+            "/o",
+            source=_letterboxed(video_codec="h264", crop=None),
+            input_args=(),
+            crop=SCOPE,
+        )
         assert _vf(cmd).startswith("fps=source_fps,crop=1920:800:0:140,")
 
     @pytest.mark.parametrize(

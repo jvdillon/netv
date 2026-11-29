@@ -219,6 +219,17 @@ def test_live_recovery_reports_a_spent_restart_budget_until_attempts_expire():
     assert policy.attempts == {"pipeline": (0, 5, 20)}
 
 
+def test_a_held_restart_blocks_others_without_spending_the_budget():
+    """Cutting bars replaces the worker on purpose; the watchdog must wait for it."""
+    policy, held = LiveRecoveryPolicy().hold("pipeline")
+    assert held
+    assert policy.permit_restart("pipeline", 0) == (policy, False)
+    assert policy.hold("pipeline") == (policy, False)
+    assert policy.attempts == {}
+    policy = policy.finish_restart("pipeline")
+    assert policy.permit_restart("pipeline", 0)[1]
+
+
 def test_live_recovery_reset_clears_failures():
     policy = LiveRecoveryPolicy(failures={"input": 1, "low": 2})
     updated = policy.reset_pipeline()

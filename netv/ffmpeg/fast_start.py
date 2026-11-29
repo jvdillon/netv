@@ -18,6 +18,7 @@ from netv.ffmpeg.commands import (
     limit_live_video_bitrate,
     live_video_bitrates,
 )
+from netv.ffmpeg.letterbox import CropBox
 from netv.ffmpeg.probe import MediaInfo
 
 
@@ -137,6 +138,7 @@ def encoder_command(
     restarting: bool = False,
     rendition: str = "low",
     grid_offset: float = 0.0,
+    crop: CropBox | None = None,
 ) -> list[str]:
     # No quality setting: live output is bitrate-bound (limit_live_video_bitrate), which
     # replaces every constant-quality option.
@@ -150,8 +152,11 @@ def encoder_command(
         source=source,
         audio_passthrough=audio_passthrough,
         input_args=(),
+        crop=crop,
         playlist=f"{rendition}.m3u8",
     )
+    # The rendition's playlist, at the path the command names it.
+    playlist = cmd[-1]
     cmd[cmd.index("-i") : cmd.index("-i")] = ["-f", "mpegts"]
     cmd[cmd.index("-probesize") + 1] = "5000000"
     # The relay starts workers at a keyframe (keyframe_replay). Audio first seen
@@ -180,7 +185,7 @@ def encoder_command(
     # These encoders mark forced non-IDR I-frames as non-key, so HLS cannot cut there.
     if cmd[cmd.index("-c:v") + 1] in ("h264_nvenc", "libx264"):
         cmd += ["-forced-idr", "1"]
-    cmd += _hls_output(directory, restarting=restarting, rendition=rendition)
+    cmd += _hls_output(playlist, restarting=restarting)
     limit_live_video_bitrate(cmd, resolution)
     return cmd
 
@@ -270,15 +275,16 @@ def detector_command() -> list[str]:
     ]
 
 
-def remux_command(directory: str, *, restarting: bool = False) -> list[str]:
+def remux_command(directory: str, *, restarting: bool = False, output: str = "low") -> list[str]:
     """Stream-copy the relay into the DVR-length rendition.
 
     Takes the encoder's place when the source already plays everywhere: same
     input, output names, segment length, and source timeline, without decoding.
 
     Args:
-        directory: Session directory receiving low.m3u8.
+        directory: Session directory.
         restarting: Resume an existing rendition after a worker restart.
+        output: Name of the playlist it writes, without ".m3u8".
 
     Returns:
         cmd: FFmpeg arguments.
@@ -307,7 +313,7 @@ def remux_command(directory: str, *, restarting: bool = False) -> list[str]:
         # program dates assume segments keep the source's timestamps.
         "-max_delay",
         "0",
-        *_hls_output(directory, restarting=restarting),
+        *_hls_output(f"{directory}/{output}.m3u8", restarting=restarting),
     ]
 
 
@@ -621,6 +627,20 @@ def playlist_end_pts(directory: str, content: str) -> float | None:
     return None if start is None else start + duration
 
 
+def playlist_start_pts(directory: str, content: str) -> float | None:
+    """Source timestamp where a playlist's first segment starts, or None.
+
+    Args:
+        directory: Directory holding the segments.
+        content: Media playlist text.
+
+    Returns:
+        start: First segment's first video timestamp, or None.
+    """
+    _, _, segments = _segments(content)
+    return segment_pts(pathlib.Path(directory) / segments[0][1]) if segments else None
+
+
 def splice_point(directory: str, low: str, up: str) -> int | None:
     """The upscaled segment that continues the plain rendition's final playlist.
 
@@ -665,6 +685,8 @@ def splice_playlists(low: str, up: str, up_from: int | None, *, list_size: int) 
     if up_from is None:
         return low
     header, low_sequence, low_segments = _segments(low)
+    # A plain playlist spliced before carries the discontinuities it rolled off.
+    carried = re.search(r"^#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)$", low, re.MULTILINE)
     _, up_sequence, up_segments = _segments(up)
     combined = [(low_sequence + i, tags, uri) for i, (tags, uri) in enumerate(low_segments)]
     after = low_sequence + len(low_segments)
@@ -676,6 +698,7 @@ def splice_playlists(low: str, up: str, up_from: int | None, *, list_size: int) 
     kept = combined[-list_size:]
     dropped = combined[: len(combined) - len(kept)]
     rolled = sum(tags.count("#EXT-X-DISCONTINUITY") for _, tags, _ in dropped)
+    rolled += 0 if carried is None else int(carried[1])
     # The upscaler's own window may have passed the switch, taking its tag along.
     rolled += up_sequence > up_from
     lines = [*header, f"#EXT-X-MEDIA-SEQUENCE:{kept[0][0]}"]
@@ -686,10 +709,11 @@ def splice_playlists(low: str, up: str, up_from: int | None, *, list_size: int) 
     return "\n".join(lines) + "\n"
 
 
-def _hls_output(directory: str, *, restarting: bool, rendition: str = "low") -> list[str]:
+def _hls_output(playlist: str, *, restarting: bool) -> list[str]:
     """HLS muxer options shared by every worker: short segments over the DVR window."""
     duration = 1.0
     flags = "delete_segments+temp_file" + ("+append_list+discont_start" if restarting else "")
+    segments = playlist.removesuffix(".m3u8")
     return [
         "-f",
         "hls",
@@ -701,10 +725,10 @@ def _hls_output(directory: str, *, restarting: bool, rendition: str = "low") -> 
         "-hls_list_size",
         str(get_live_hls_list_size(duration)),
         "-hls_segment_filename",
-        f"{directory}/{rendition}_%06d.ts",
+        f"{segments}_%06d.ts",
         "-hls_flags",
         flags,
-        f"{directory}/{rendition}.m3u8",
+        playlist,
     ]
 
 

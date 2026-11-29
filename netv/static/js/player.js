@@ -40,6 +40,8 @@
   let progressPollTimerId = null;
   // The picture's part of each frame ({left, top, width, height} fractions), or null.
   let pictureCrop = null;
+  // The viewer's choice for this page: false shows the whole frame, bars included.
+  let hideBars = true;
   let cropPollTimerId = null;
   let lastSavedPosition = 0;
   let savePositionTimeout = null;
@@ -1105,7 +1107,10 @@
   // page's base cap of a video at its container's width, which would shrink a
   // pillarboxed frame back inside the player and shift its picture off center.
   function applyPictureCrop() {
-    const crop = pictureCrop;
+    const crop = hideBars ? pictureCrop : null;
+    document.getElementById("menu-bars")?.classList.toggle("hidden", !pictureCrop);
+    const check = document.getElementById("bars-check");
+    if (check) check.textContent = hideBars ? "✓" : "";
     if (!crop || !video.videoWidth || !video.videoHeight) {
       for (const name of ["position", "left", "top", "width", "height", "maxWidth"]) {
         video.style[name] = "";
@@ -2134,6 +2139,12 @@
         console.error("[X] Error:", e);
         showError();
       }
+    });
+
+    document.getElementById("menu-bars")?.addEventListener("click", () => {
+      settingsMenu.classList.remove("open");
+      hideBars = !hideBars;
+      applyPictureCrop();
     });
 
     document.getElementById("menu-jump")?.addEventListener("click", () => {

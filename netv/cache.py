@@ -41,6 +41,9 @@ HwAccel: TypeAlias = Literal[
 
 # The settings page's choices; a stored value outside them fails to load.
 MaxResolution: TypeAlias = Literal["4k", "1080p", "720p", "480p"]
+# A picture's black bars: "show" plays the whole frame, "hide" finds the bars and the
+# player hides them, "cut" removes them from the encoded pixels.
+BarsMode: TypeAlias = Literal["show", "hide", "cut"]
 
 
 class SourceConfig(TypedDict):
@@ -75,6 +78,8 @@ class ServerSettings(TypedDict):
     sources: list[SourceConfig]
     user_agent_preset: str
     user_agent_custom: str
+    bars_live: BarsMode
+    bars_vod: BarsMode
     max_resolution: NotRequired[MaxResolution]
     quality: NotRequired[str]
     sr_model: NotRequired[str]
@@ -603,6 +608,22 @@ def hw_accel(value: str) -> HwAccel:
             return _default_encoder()
 
 
+def bars_mode(value: str) -> BarsMode:
+    """Map a submitted black-bars choice to a mode; an unknown one removes the bars.
+
+    Args:
+        value: The choice submitted.
+
+    Returns:
+        mode: The choice, or "cut".
+    """
+    match value:
+        case "show" | "hide" as mode:
+            return mode
+        case _:
+            return "cut"
+
+
 @dataclass(kw_only=True, slots=True, frozen=True)
 class Source:
     id: str
@@ -649,6 +670,8 @@ def load_server_settings() -> ServerSettings:
             "sources": [],
             "user_agent_preset": "tivimate",
             "user_agent_custom": "",
+            "bars_live": "hide",
+            "bars_vod": "cut",
             **raw,
             "transcode_hw": hw_accel(stored_hw)
             if isinstance(stored_hw, str)
