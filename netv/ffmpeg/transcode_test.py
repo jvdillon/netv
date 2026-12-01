@@ -28,8 +28,8 @@ from netv.ffmpeg import commands, fast_start, probe, transcode
 from netv.ffmpeg.dynamic_crop import CropTracker, Detection
 from netv.ffmpeg.fast_start import master_playlist
 from netv.ffmpeg.fast_start_test import playlist
-from netv.ffmpeg.letterbox import CropBox, detection_file
-from netv.ffmpeg.letterbox_test import SCOPE, scope_blocks
+from netv.ffmpeg.letterbox import CropBox
+from netv.ffmpeg.letterbox_test import SCOPE
 from netv.ffmpeg.probe import AudioTrack, MediaInfo, SubtitleStream
 from netv.playback_policy import LiveRecoveryPolicy, PlaybackHealth, PlaybackPolicy
 from netv.relay import Subscription
@@ -39,6 +39,7 @@ from netv.testing import (
     FakeProcess,
     FakeResponse,
     FakeRun,
+    FakeSink,
     FakeTask,
     FakeUpstream,
     FakeUpstreams,
@@ -703,7 +704,7 @@ class TestStopSession:
         caplog: pytest.LogCaptureFixture,
     ):
         """Stop caches VOD session instead of removing it, even for one minute."""
-        process = FakeProcess(exit_code=None)
+        process, detector = FakeProcess(exit_code=None), FakeProcess(exit_code=None)
         env.sessions["s"] = transcode.TranscodeSession(
             process=process,
             dir=str(tmp_path),
@@ -711,6 +712,7 @@ class TestStopSession:
             is_vod=True,
             last_access=_NOW - 5,
             started=_NOW,
+            detector=_proc(detector),
         )
         _save_settings_cache(vod_mins=1)
         with caplog.at_level(logging.INFO, logger="netv.ffmpeg.transcode"):
@@ -718,6 +720,9 @@ class TestStopSession:
         assert "s" in env.sessions
         assert env.sessions["s"].get("last_access") == _NOW
         assert process.signals == ["TERM"]
+        # A resume launches the cached session's next detector.
+        assert detector.signals == ["TERM"]
+        assert "detector" not in env.sessions["s"]
         assert tmp_path.exists()
         assert "Session s cached (ffmpeg stopped, segments kept)" in caplog.messages
 
@@ -2729,8 +2734,9 @@ async def test_do_start_applies_the_quality_setting(env: _Env, tasks: Background
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "seek_offset,exit_code,waited,logged_exit",
-    # Past the deadline, only a process still running holds the report back (1 s).
-    [(0, None, 31.0, -1), (0.5, 0, 40.0, -1), (42.0, 3, 40.0, 3)],
+    # Past the deadline, only a process still running holds the report back (1 s); one
+    # that exited is reported at the next poll.
+    [(0, None, 31.0, -1), (0.5, 0, 0.2, -1), (42.0, 3, 0.2, 3)],
 )
 async def test_failed_start_reports_the_last_stderr_lines(
     env: _Env,
@@ -2765,7 +2771,8 @@ async def test_failed_start_reports_the_last_stderr_lines(
     applied = f"Applying seek_offset={seek_offset:.1f} from previous session"
     assert (applied in messages) is (seek_offset > 0)
     assert not env.sessions
-    assert not list(env.root.iterdir())
+    # A failed ffmpeg's monitor may be the one removing the directory.
+    await until(lambda: not list(env.root.iterdir()))
 
 
 @pytest.mark.asyncio
@@ -3433,12 +3440,6 @@ async def test_seek_restarts_ffmpeg_at_target(
     assert f"Seek ready: {seek_dir / 'stream.m3u8'}" in caplog.messages
     # The target segment is re-encoded; a stale caption playlist goes too.
     assert found == [False, False]
-    assert _detects(command)
-    # Its monitor reports the new ffmpeg's failure under the session.
-    env.launcher.processes[0].kill()
-    with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
-        await _tasks(tasks, "_monitor_seek_ffmpeg")[0].run()
-    assert caplog.messages[-1] == "Seek ffmpeg exited with code -9 for session v"
     i = command.index("-i")
     assert command[i - 2 : i + 2] == ["-ss", "9.0", "-i", "http://movie"]
     delay = command.index("-max_delay")
@@ -3455,6 +3456,12 @@ async def test_seek_restarts_ffmpeg_at_target(
     assert env.sessions["v"]["process"] is env.launcher.processes[0]
     assert [call[-1] for call in env.run.calls] == ["http://movie", "http://movie"]
     assert env.sessions["v"].get("caption_timestamp_origin") == 10.0
+    # Its monitor reports the new ffmpeg's failure under the session, which it ends.
+    env.launcher.processes[0].kill()
+    with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
+        await _tasks(tasks, "_monitor_vod_ffmpeg")[0].run()
+    assert "Seek ffmpeg exited with code -9 for session v" in caplog.messages
+    assert "v" not in env.sessions
 
 
 @pytest.mark.asyncio
@@ -3594,7 +3601,6 @@ def _encodes_as_asked(command: Sequence[str], *, crf: str, height: str) -> bool:
         and _option(command, "-c:a") == "copy"
         and _option(command, "-hls_list_size") == "0"
         and "0:2" in _maps(command)
-        and _detects(command)
     )
 
 
@@ -3666,11 +3672,11 @@ async def test_a_seek_of_an_episode_uses_and_records_that_episode(
     (command,) = env.launcher.commands
     assert "0:3" in _maps(command)
     # The bars it found are recorded as that episode's.
-    _detected(seek_dir)
-    await transcode.seek_transcode("v", 30.0)
+    _found(env.sessions["v"], _SCOPE_PIXELS)
+    await transcode.stop_session("v", force=True)
     _, episode, _ = probe._series_probe_cache[5]["episodes"][2]
     assert episode is not None
-    assert episode.crop == SCOPE
+    assert episode.crop == _SCOPE_CROP
 
 
 @pytest.mark.asyncio
@@ -3893,7 +3899,7 @@ async def test_start_fast_live_runs_one_worker_fed_by_the_relay(
     assert session.get("audio_passthrough") is False
     assert session.get("watchdog_task") is fast_env.tasks[-1]
     assert _coroutine_names(fast_env) == [
-        "_monitor_fast_process",
+        "_monitor_process",
         "_launch_detector",
         "_watch_fast_live",
     ]
@@ -4295,8 +4301,8 @@ async def test_a_worker_launch_hands_its_session_to_its_tasks(
     [encoder] = env.launcher.processes
     encoder.terminate()
     with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
-        await _tasks(fast_env, "_monitor_fast_process")[0].run()
-    assert f"Fast-start encoder exited for {session_id} (code -15): no stderr" in caplog.messages
+        await _tasks(fast_env, "_monitor_process")[0].run()
+    assert f"Encoder exited for {session_id} (code -15): no stderr" in caplog.messages
     # The detector joins the session.
     _probe_1080(env)
     [detector_launch] = _tasks(fast_env, "_launch_detector")
@@ -4456,7 +4462,7 @@ async def test_startup_switches_to_the_ai_upscale_rendition_once_it_caught_up(
     assert plain.command[-1].endswith("/low.m3u8")
     assert not _upscales(plain.command)
     assert _coroutine_names(upscaler) == [
-        "_monitor_fast_process",
+        "_monitor_process",
         "_launch_detector",
         "_upgrade_to_upscale",
         "_watch_fast_live",
@@ -4482,7 +4488,7 @@ async def test_startup_switches_to_the_ai_upscale_rendition_once_it_caught_up(
     assert plain.process.signals == ["TERM"]
     await plain_subscription.wait_closed()
     assert plain.process.stdin.closed
-    assert _coroutine_names(upscaler)[-1] == "_monitor_fast_process"
+    assert _coroutine_names(upscaler)[-1] == "_monitor_process"
     assert (
         f"Fast-start session {result['session_id']} switched to its AI Upscale rendition"
         in caplog.messages
@@ -4663,8 +4669,8 @@ async def test_the_ai_upscale_switch_hands_the_session_its_worker(
     # Its monitor reports its exit under the session.
     up.process.terminate()
     with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
-        await _tasks(tasks, "_monitor_fast_process")[-1].run()
-    assert caplog.messages == ["Fast-start upscale exited for live (code -15): no stderr"]
+        await _tasks(tasks, "_monitor_process")[-1].run()
+    assert caplog.messages == ["Upscale exited for live (code -15): no stderr"]
 
 
 @pytest.mark.asyncio
@@ -5013,41 +5019,60 @@ async def test_monitor_stderr_collects_lines(caplog: pytest.LogCaptureFixture):
 
 
 @pytest.mark.asyncio
-async def test_monitor_resume_invalidates_quick_failure(env: _Env, tmp_path: pathlib.Path):
+@pytest.mark.parametrize("role", ["Transcode", "Seek", "Resume"])
+async def test_a_vod_ffmpeg_failing_at_once_ends_its_session(
+    env: _Env,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    role: str,
+):
+    process = FakeProcess(exit_code=1)
     env.sessions["s"] = _live(tmp_path)
-    env.urls["http://m"] = "s"
-    await transcode._monitor_resume_ffmpeg(_proc(FakeProcess(exit_code=1)), "s", "http://m")
+    env.sessions["s"]["process"] = process
+    env.urls["http://live"] = "s"
+    with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
+        await transcode._monitor_vod_ffmpeg(_proc(process), "s", role=role)
+    assert caplog.messages == [f"{role} ffmpeg exited with code 1 for session s"]
     assert not env.sessions
     assert not env.urls
     assert not tmp_path.exists()
 
 
 @pytest.mark.asyncio
-async def test_monitor_resume_keeps_session_after_clean_or_slow_exit(
+async def test_a_vod_session_outlives_a_clean_or_slow_exit(
     env: _Env,
     tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
 ):
     env.sessions["s"] = _live(tmp_path)
-    env.urls["http://m"] = "s"
-    await transcode._monitor_resume_ffmpeg(_proc(FakeProcess(exit_code=0)), "s", "http://m")
-    await transcode._monitor_resume_ffmpeg(
-        _proc(FakeProcess(exit_code=1)),
-        "s",
-        "http://m",
-        quick_failure_threshold_sec=0,
-    )
+    for process, threshold in ((FakeProcess(exit_code=0), 10.0), (FakeProcess(exit_code=1), 0.0)):
+        env.sessions["s"]["process"] = process
+        with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
+            await transcode._monitor_vod_ffmpeg(
+                _proc(process),
+                "s",
+                role="Seek",
+                quick_failure_threshold_sec=threshold,
+            )
+    assert caplog.messages == ["Seek ffmpeg exited with code 1 for session s"]
     assert set(env.sessions) == {"s"}
-    assert env.urls == {"http://m": "s"}
 
 
 @pytest.mark.asyncio
-async def test_monitor_seek_logs_failure(caplog: pytest.LogCaptureFixture):
+async def test_a_replaced_vod_ffmpeg_s_exit_is_not_the_session_s(
+    env: _Env,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    """A seek stops the resumed ffmpeg; its signal is no failure of the session."""
+    env.sessions["s"] = _live(tmp_path)
+    resumed = FakeProcess(exit_code=None)
+    resumed.terminate()
     with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
-        await transcode._monitor_seek_ffmpeg(_proc(FakeProcess(exit_code=0)), "s")
-        await transcode._monitor_seek_ffmpeg(_proc(FakeProcess(exit_code=2)), "s")
-    assert [r.getMessage() for r in caplog.records] == [
-        "Seek ffmpeg exited with code 2 for session s",
-    ]
+        await transcode._monitor_vod_ffmpeg(_proc(resumed), "s", role="Resume")
+    assert caplog.messages == []
+    assert set(env.sessions) == {"s"}
+    assert tmp_path.exists()
 
 
 @pytest.mark.asyncio
@@ -5336,7 +5361,7 @@ async def test_a_resume_encodes_as_the_settings_and_session_ask(
     assert f"Started resume ffmpeg pid={process.pid} for v" in caplog.messages
     # Its monitor drops the session when the resumed ffmpeg fails at once.
     process.kill()
-    await _tasks(tasks, "_monitor_resume_ffmpeg")[0].run()
+    await _tasks(tasks, "_monitor_vod_ffmpeg")[0].run()
     assert "v" not in env.sessions
     assert "http://movie" not in env.urls
 
@@ -5911,14 +5936,14 @@ async def test_a_bar_detector_s_exit_is_logged(
     session["detector"] = _proc(detector)
     env.sessions["live"] = session
     with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
-        await transcode._monitor_fast_process(_proc(detector), "bar detector", "live")
+        await transcode._monitor_process(_proc(detector), "bar detector", "live")
         # A replaced detector exits quietly.
-        await transcode._monitor_fast_process(_proc(FakeProcess(exit_code=0)), "detector", "live")
-    assert caplog.messages == ["Fast-start bar detector exited for live (code 0): no stderr"]
+        await transcode._monitor_process(_proc(FakeProcess(exit_code=0)), "detector", "live")
+    assert caplog.messages == ["Bar detector exited for live (code 0): no stderr"]
 
 
 @pytest.mark.asyncio
-async def test_monitor_fast_process(
+async def test_monitor_process(
     env: _Env,
     caplog: pytest.LogCaptureFixture,
     tmp_path: pathlib.Path,
@@ -5935,20 +5960,20 @@ async def test_monitor_fast_process(
             url="http://stream.test/live",
         )
     with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
-        await transcode._monitor_fast_process(_proc(process), "encoder", "f")
-        await transcode._monitor_fast_process(_proc(quiet), "remux", "g")
+        await transcode._monitor_process(_proc(process), "encoder", "f")
+        await transcode._monitor_process(_proc(quiet), "remux", "g")
         # A replaced worker, or one whose session ended, exits quietly.
-        await transcode._monitor_fast_process(_proc(FakeProcess(exit_code=1)), "encoder", "f")
-        await transcode._monitor_fast_process(_proc(FakeProcess(exit_code=1)), "encoder", "x")
+        await transcode._monitor_process(_proc(FakeProcess(exit_code=1)), "encoder", "f")
+        await transcode._monitor_process(_proc(FakeProcess(exit_code=1)), "encoder", "x")
     warnings = [r.getMessage() for r in caplog.records]
     assert warnings == [
-        "Fast-start encoder exited for f (code 1): "
+        "Encoder exited for f (code 1): "
         + " | ".join([f"line {i}" for i in range(1, 9)] + ["bad \ufffd byte", "failed"]),
-        "Fast-start remux exited for g (code 3): no stderr",
+        "Remux exited for g (code 3): no stderr",
     ]
     process.stderr = None
     with pytest.raises(ValueError, match=r"^Expected process\.stderr is not None\.$"):
-        await transcode._monitor_fast_process(_proc(process), "encoder", "f")
+        await transcode._monitor_process(_proc(process), "encoder", "f")
 
 
 def test_log_watchdog_delay_rate_limited(caplog: pytest.LogCaptureFixture, tmp_path: pathlib.Path):
@@ -6058,7 +6083,7 @@ async def test_restart_pipeline_success(
     assert session["live_recovery"].pending == frozenset()
     assert "watchdog_recovering" not in session
     # A reconnected relay ended its old detector's input; it gets a new one.
-    assert _coroutine_names(tasks) == ["_monitor_fast_process"] + (
+    assert _coroutine_names(tasks) == ["_monitor_process"] + (
         ["_launch_detector"] if stage == "input" else []
     )
     assert [r.getMessage() for r in caplog.records] == [
@@ -6553,14 +6578,18 @@ async def test_running_pipeline_tolerates_thirty_second_publication_gap(recovery
 # =============================================================================
 
 
-def _detected(
-    directory: pathlib.Path,
-    *,
-    seconds: int = 60,
-    playlist: str = "stream.m3u8",
-) -> None:
-    """Write ``seconds`` of a transcode's detections of a ``SCOPE`` picture."""
-    (directory / detection_file(playlist)).write_text(scope_blocks(0, seconds - 1))
+_SCOPE_PIXELS = (0, 140, 1920, 800)
+_SCOPE_CROP = CropBox(top=round(140 / 1080, 4), height=round(800 / 1080, 4))
+_FULL_PIXELS = (0, 0, 1920, 1080)
+_PILLAR_PIXELS = (240, 0, 1440, 1080)
+
+
+def _found(session: transcode.TranscodeSession, *crops: tuple[int, int, int, int]) -> None:
+    """Give ``session`` a 1080p tracker that approved each of ``crops`` in turn."""
+    tracker = CropTracker(width=1920, height=1080)
+    for index, (x, y, w, h) in enumerate(crop for crop in crops for _ in range(3)):
+        tracker.feed(Detection(x=x, y=y, w=w, h=h, pts=index))
+    session["crop_tracker"] = tracker
 
 
 def _letterboxed_movie(crop: CropBox | None = SCOPE, *, video_codec: str = "hevc") -> MediaInfo:
@@ -6592,10 +6621,6 @@ def _software(*, probe_movies: bool = True, bars_vod: cache.BarsMode = "cut") ->
     )
 
 
-def _detects(command: Sequence[str]) -> bool:
-    return any("cropdetect" in arg for arg in command)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("bars", "cut", "detects"),
@@ -6608,7 +6633,6 @@ async def test_a_movie_s_bars_follow_the_setting(
     cut: bool,
     detects: bool,
 ):
-    del tasks
     _software(bars_vod=bars)
     probe.remember_probe("http://movie", _letterboxed_movie())
     result = await transcode._do_start_transcode("http://movie", "movie", None, None, 0)
@@ -6616,7 +6640,7 @@ async def test_a_movie_s_bars_follow_the_setting(
     assert ("crop" in session) is cut
     (command,) = env.launcher.commands
     assert ("crop=" in _option(command, "-vf")) is cut
-    assert _detects(command) is detects
+    assert ("_launch_detector" in _coroutine_names(tasks)) is detects
 
 
 @pytest.mark.asyncio
@@ -6654,8 +6678,20 @@ async def test_a_copyable_movie_is_cut_when_ai_upscale_re_encodes_it(
 
 
 @pytest.mark.asyncio
+async def test_a_copied_catchup_follows_its_bars(archive: _Env, tasks: BackgroundTasks):
+    """Its frames are never decoded by its ffmpeg, so a detector reads its segments."""
+    cache.save_server_settings({**cache.load_server_settings(), "probe_movies": True})
+    probe.remember_probe(ARCHIVE_URL, _letterboxed_movie(crop=None, video_codec="h264"))
+    await transcode._do_start_transcode(ARCHIVE_URL, "movie", None, None, 0)
+    (command,) = archive.launcher.commands
+    assert _option(command, "-c:v") == "copy"
+    assert _coroutine_names(tasks).count("_launch_detector") == 1
+
+
+@pytest.mark.asyncio
 async def test_a_movie_shown_whole_seeks_and_resumes_without_looking_for_bars(
     env: _Env,
+    tasks: BackgroundTasks,
     seek_dir: pathlib.Path,
     tmp_path: pathlib.Path,
 ):
@@ -6674,9 +6710,8 @@ async def test_a_movie_shown_whole_seeks_and_resumes_without_looking_for_bars(
         started=_NOW,
     )
     assert await transcode._try_reuse_session("s", "http://movie", "movie") is not None
-    seek, resume = env.launcher.commands
-    assert not _detects(seek)
-    assert not _detects(resume)
+    assert len(env.launcher.commands) == 2
+    assert "_launch_detector" not in _coroutine_names(tasks)
 
 
 @pytest.mark.asyncio
@@ -6710,21 +6745,41 @@ async def test_a_movie_with_known_bars_starts_without_them(env: _Env, tasks: Bac
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("session_crop", [None, SCOPE])
-async def test_a_seek_records_the_bars_found_and_keeps_the_session_s_crop(
+async def test_a_seek_keeps_the_session_s_crop(
     env: _Env,
     seek_dir: pathlib.Path,
     session_crop: CropBox | None,
 ):
+    del seek_dir
     _software()
     probe.remember_probe("http://movie", _letterboxed_movie(crop=None))
     if session_crop is not None:
         env.sessions["v"]["crop"] = session_crop
-    _detected(seek_dir)
     await transcode.seek_transcode("v", 9.0)
-    assert _cached_crop("http://movie") == SCOPE
     (command,) = env.launcher.commands
     # New segments match the ones the session already encoded.
     assert ("crop=" in _option(command, "-vf")) is (session_crop is not None)
+
+
+@pytest.mark.asyncio
+async def test_a_seek_keeps_the_session_s_one_detector(
+    env: _Env,
+    tasks: BackgroundTasks,
+    seek_dir: pathlib.Path,
+):
+    """It follows the session's segments, whichever of its ffmpegs writes them."""
+    del seek_dir
+    _software(bars_vod="hide")
+    env.sessions["v"]["detector"] = _proc(FakeProcess(exit_code=None))
+    await transcode.seek_transcode("v", 9.0)
+    assert "_launch_detector" not in _coroutine_names(tasks)
+    # One that exited is replaced.
+    env.sessions["v"]["detector"] = _proc(FakeProcess(exited=True))
+    await transcode.seek_transcode("v", 30.0)
+    [launch] = _tasks(tasks, "_launch_detector")
+    _probe_1080(env)
+    await launch.run()
+    assert env.sessions["v"].get("detector") is env.launcher.processes[-1]
 
 
 @pytest.mark.asyncio
@@ -6744,18 +6799,15 @@ async def test_a_cropped_session_stays_cropped_whatever_the_settings_became(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("session_crop", [None, SCOPE])
-async def test_a_resume_keeps_the_session_s_crop_and_records_the_bars_found(
+async def test_a_resume_keeps_the_session_s_crop_and_follows_its_bars(
     env: _Env,
     tasks: BackgroundTasks,
     tmp_path: pathlib.Path,
     session_crop: CropBox | None,
 ):
-    del tasks
     _software()
     probe.remember_probe("http://ep", _letterboxed_movie(crop=None))
     (tmp_path / "seg000.ts").write_bytes(b"x" * 2000)
-    # The ffmpeg that died left its detections; the next one empties the file.
-    _detected(tmp_path)
     env.sessions["s"] = transcode.TranscodeSession(
         dir=str(tmp_path),
         process=FakeProcess(exited=True),
@@ -6769,49 +6821,30 @@ async def test_a_resume_keeps_the_session_s_crop_and_records_the_bars_found(
     (command,) = env.launcher.commands
     # Appended segments continue the playlist, so they keep its frame size.
     assert ("crop=" in _option(command, "-vf")) is (session_crop is not None)
-    assert _cached_crop("http://ep") == SCOPE
+    assert _coroutine_names(tasks).count("_launch_detector") == 1
 
 
-@pytest.mark.asyncio
-async def test_a_resumed_episode_records_its_own_bars(
-    env: _Env,
-    tasks: BackgroundTasks,
-    tmp_path: pathlib.Path,
-):
-    """It played from its series' shared probe; the bars found are recorded as its own."""
-    del tasks
-    _software()
-    probe._series_probe_cache[5] = {
-        "name": "S",
-        "mru": 1,
-        "episodes": {1: (1.0, _letterboxed_movie(crop=None), list[SubtitleStream]())},
-    }
-    (tmp_path / "seg000.ts").write_bytes(b"x" * 2000)
-    _detected(tmp_path)
-    env.sessions["s"] = transcode.TranscodeSession(
-        dir=str(tmp_path),
-        process=FakeProcess(exited=True),
-        url="http://ep2",
-        is_vod=True,
-        started=_NOW,
-        series_id=5,
-        episode_id=2,
-    )
-    assert await transcode._try_reuse_session("s", "http://ep2", "series") is not None
-    _, episode, _ = probe._series_probe_cache[5]["episodes"][2]
-    assert episode is not None
-    assert episode.crop == SCOPE
-
-
-@pytest.mark.parametrize(("url", "recorded"), [("http://vod", True), (ARCHIVE_URL, False)])
+@pytest.mark.parametrize(
+    ("url", "session_crop", "crops", "recorded"),
+    [
+        ("http://vod", None, [_SCOPE_PIXELS], _SCOPE_CROP),
+        # Found in the session's cropped frames: the picture of the uncropped frame.
+        ("http://vod", CropBox(top=0.1, height=0.8), [_FULL_PIXELS], CropBox(top=0.1, height=0.8)),
+        # A shape that changed keeps every picture any shape showed.
+        ("http://vod", None, [_SCOPE_PIXELS, _PILLAR_PIXELS], CropBox()),
+        ("http://vod", None, [], None),
+        (ARCHIVE_URL, None, [_SCOPE_PIXELS], None),
+    ],
+)
 def test_stopping_a_movie_records_the_bars_found(
     env: _Env,
     tmp_path: pathlib.Path,
     url: str,
-    recorded: bool,
+    session_crop: CropBox | None,
+    crops: list[tuple[int, int, int, int]],
+    recorded: CropBox | None,
 ):
     probe.remember_probe(url, _letterboxed_movie(crop=None))
-    _detected(tmp_path)
     env.sessions["s"] = transcode.TranscodeSession(
         process=FakeProcess(exit_code=None),
         dir=str(tmp_path),
@@ -6819,20 +6852,47 @@ def test_stopping_a_movie_records_the_bars_found(
         is_vod=True,
         started=_NOW,
     )
+    if session_crop is not None:
+        env.sessions["s"]["crop"] = session_crop
+    _found(env.sessions["s"], *crops)
     asyncio.run(transcode.stop_session("s", force=True))
-    assert _cached_crop(url) == (SCOPE if recorded else None)
+    assert _cached_crop(url) == recorded
+
+
+def test_a_movie_without_a_detector_records_no_bars(env: _Env, tmp_path: pathlib.Path):
+    probe.remember_probe("http://vod", _letterboxed_movie(crop=None))
+    env.sessions["s"] = transcode.TranscodeSession(
+        process=FakeProcess(exit_code=None),
+        dir=str(tmp_path),
+        url="http://vod",
+        is_vod=True,
+        started=_NOW,
+    )
+    asyncio.run(transcode.stop_session("s", force=True))
+    assert _cached_crop("http://vod") is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_records_each_movie_s_bars(env: _Env, tmp_path: pathlib.Path):
+    probe.remember_probe("http://vod", _letterboxed_movie(crop=None))
+    env.sessions["s"] = transcode.TranscodeSession(
+        process=FakeProcess(exit_code=None),
+        dir=str(tmp_path),
+        url="http://vod",
+        is_vod=True,
+        started=_NOW,
+    )
+    _found(env.sessions["s"], _SCOPE_PIXELS)
+    await transcode.shutdown()
+    assert _cached_crop("http://vod") == _SCOPE_CROP
 
 
 def test_stopping_live_records_no_bars(env: _Env, tmp_path: pathlib.Path):
     probe.remember_probe("http://live", _letterboxed_movie(crop=None))
-    _detected(tmp_path)
     env.sessions["s"] = _live(tmp_path)
+    _found(env.sessions["s"], _SCOPE_PIXELS)
     asyncio.run(transcode.stop_session("s", force=True))
     assert _cached_crop("http://live") is None
-
-
-_SCOPE_PIXELS = (0, 140, 1920, 800)
-_SCOPE_CROP = CropBox(top=round(140 / 1080, 4), height=round(800 / 1080, 4))
 
 
 def _detector_output(*crops: tuple[int, int, int, int], start: float = 0) -> list[bytes]:
@@ -6881,9 +6941,6 @@ async def test_a_live_player_s_crop_follows_its_detector(
     assert transcode.crop_view("live", "u") == _SCOPE_CROP
     await transcode.stop_session("live", force=True)
     assert detector.returncode is not None
-
-
-_FULL_PIXELS = (0, 0, 1920, 1080)
 
 
 async def _cut_session(
@@ -7286,8 +7343,8 @@ async def test_a_detector_reads_the_relay_from_its_earliest_keyframe(
     # Its monitor reports its exit under the session.
     detector.terminate()
     with caplog.at_level(logging.WARNING, logger="netv.ffmpeg.transcode"):
-        await _tasks(tasks, "_monitor_fast_process")[0].run()
-    assert caplog.messages == ["Fast-start bar detector exited for live (code -15): no stderr"]
+        await _tasks(tasks, "_monitor_process")[0].run()
+    assert caplog.messages == ["Bar detector exited for live (code -15): no stderr"]
 
 
 @pytest.mark.asyncio
@@ -7304,6 +7361,8 @@ async def test_a_detector_needs_its_pipes(
     _probe_1080(env)
     with pytest.raises(ValueError, match=r"^Expected process\.stdin is not None\.$"):
         await transcode._launch_detector("live", session)
+    with pytest.raises(ValueError, match=r"^Expected process\.stdin is not None\.$"):
+        await transcode._feed_segments("live", session, _proc(deaf))
     mute = FakeProcess(exit_code=None)
     mute.stdout = None
     with pytest.raises(ValueError, match=r"^Expected process\.stdout is not None\.$"):
@@ -7363,27 +7422,106 @@ async def test_a_stream_of_unknown_frame_size_gets_no_detector(
         await transcode._launch_detector("live", session, size_attempts=3)
     assert env.launcher.commands == []
     assert env.clock.sleeps == [1.0] * 4
-    assert (
-        caplog.messages.count("Fast-start session live finds no bars: no frame size was probed")
-        == 2
-    )
+    assert caplog.messages.count("Session live finds no bars: no frame size was probed") == 2
 
 
-def test_a_movie_shows_its_bars_once_five_seconds_were_sampled(env: _Env, tmp_path: pathlib.Path):
-    env.sessions["m"] = _live(tmp_path)
-    env.sessions["m"].update(username="u", is_vod=True)
-    assert transcode.crop_view("m", "u") is None
-    _detected(tmp_path, seconds=4)
-    assert transcode.crop_view("m", "u") is None
-    _detected(tmp_path, seconds=5)
-    assert transcode.crop_view("m", "u") == SCOPE
-
-
-def test_a_cropped_movie_shows_only_the_bars_its_crop_missed(env: _Env, tmp_path: pathlib.Path):
+def test_a_movie_s_crop_follows_its_detector(env: _Env, tmp_path: pathlib.Path):
+    """It reads the session's output frames, whatever crop its encoder cut."""
     env.sessions["m"] = _live(tmp_path)
     env.sessions["m"].update(username="u", is_vod=True, crop=CropBox(top=0.1, height=0.8))
-    _detected(tmp_path)
-    assert transcode.crop_view("m", "u") == CropBox(top=0.0375, height=0.925)
+    assert transcode.crop_view("m", "u") is None
+    _found(env.sessions["m"], _SCOPE_PIXELS)
+    assert transcode.crop_view("m", "u") == _SCOPE_CROP
+
+
+def _vod(directory: pathlib.Path, env: _Env) -> transcode.TranscodeSession:
+    session = _live(directory, url="http://vod")
+    session["is_vod"] = True
+    env.sessions["m"] = session
+    return session
+
+
+@pytest.mark.asyncio
+async def test_a_movie_s_detector_reads_its_segments(
+    env: _Env,
+    tasks: BackgroundTasks,
+    tmp_path: pathlib.Path,
+):
+    """A copied movie or catchup is never decoded by its ffmpeg; its segments are."""
+    session = _vod(tmp_path, env)
+    _media_playlist(tmp_path / "stream.m3u8", ["seg000.ts", "seg001.ts"])
+    _probe_1080(env)
+    await transcode._launch_detector("m", session)
+    # Its frame size is its first segment's.
+    assert env.run.calls[-1][-1] == str(tmp_path / "detector.ts")
+    assert (tmp_path / "detector.ts").read_bytes() == (tmp_path / "seg000.ts").read_bytes()
+    [launch] = env.launcher.launches
+    assert launch.command == fast_start.detector_command()
+    assert session.get("detector") is launch.process
+    assert "detector_subscription" not in session
+    tracker = session.get("crop_tracker")
+    assert tracker is not None
+    assert tracker.size == (1920, 1080)
+    assert _coroutine_names(tasks) == ["_monitor_process", "_follow_detections", "_feed_segments"]
+
+
+def test_a_detector_s_frame_size_waits_for_a_first_segment(env: _Env, tmp_path: pathlib.Path):
+    del env
+    assert transcode._first_segment(str(tmp_path)) == b""
+    # Listed, then deleted by a seek.
+    (tmp_path / "stream.m3u8").write_text("#EXTINF:3.0,\nseg000.ts\n")
+    assert transcode._first_segment(str(tmp_path)) == b""
+
+
+@pytest.mark.asyncio
+async def test_a_detector_is_fed_each_listed_segment_once(env: _Env, tmp_path: pathlib.Path):
+    session = _vod(tmp_path, env)
+    names = [f"seg00{n}.ts" for n in range(4)]
+    _media_playlist(tmp_path / "stream.m3u8", names[:2])
+    detector = FakeProcess(exit_code=None)
+    polls: list[float] = []
+
+    async def poll(seconds: float) -> None:
+        polls.append(seconds)
+        if len(polls) == 1:
+            _media_playlist(tmp_path / "stream.m3u8", names)
+            # A seek deleted a segment before it was fed.
+            (tmp_path / names[2]).unlink()
+        else:
+            del env.sessions["m"]
+
+    await transcode._feed_segments("m", session, _proc(detector), sleep=poll)
+    fed = [names[0], names[1], names[3]]
+    assert bytes(detector.stdin.written) == b"".join((tmp_path / n).read_bytes() for n in fed)
+    assert detector.stdin.closed
+    assert polls == [1.0, 1.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", ["exited", "broken"])
+async def test_a_detector_that_ended_is_fed_no_more(
+    env: _Env,
+    tmp_path: pathlib.Path,
+    ended: str,
+):
+    session = _vod(tmp_path, env)
+    _media_playlist(tmp_path / "stream.m3u8", ["seg000.ts"])
+    detector = FakeProcess(exit_code=None, exited=ended == "exited")
+    if ended == "broken":
+        detector.stdin = FakeSink(error=BrokenPipeError())
+
+    async def never(seconds: float) -> None:
+        raise AssertionError(seconds)
+
+    await transcode._feed_segments("m", session, _proc(detector), sleep=never)
+    assert detector.stdin.written == b""
+    assert detector.stdin.closed
+
+
+def test_a_movie_gone_starts_no_detector(env: _Env, tasks: BackgroundTasks):
+    del env
+    transcode._detect_vod_bars("missing", transcode._vod_encoding(cache.load_server_settings()))
+    assert tasks.tasks == []
 
 
 def test_crop_view_of_another_user_s_session_is_not_found(env: _Env, tmp_path: pathlib.Path):

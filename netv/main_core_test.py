@@ -43,8 +43,7 @@ from netv import (
 from netv.cache import SourceConfig
 from netv.chromecast import CastSession
 from netv.ffmpeg import commands, probe, transcode
-from netv.ffmpeg.letterbox import detection_file
-from netv.ffmpeg.letterbox_test import scope_blocks
+from netv.ffmpeg.dynamic_crop import CropTracker, Detection
 from netv.ffmpeg.transcode import TranscodeSession
 from netv.xtream import ProviderRecord
 
@@ -2833,9 +2832,12 @@ def test_transcode_crop_reports_the_picture_area(
 ) -> None:
     sessions["abc"] = _session(tmp_path / "abc", is_vod=True)
     assert api.get("/transcode/crop/abc").json() == {"crop": None}
-    (tmp_path / "abc" / detection_file("stream.m3u8")).write_text(scope_blocks(0, 59))
+    tracker = CropTracker(width=1920, height=1080)
+    for pts in range(3):
+        tracker.feed(Detection(x=0, y=140, w=1920, h=800, pts=pts))
+    sessions["abc"]["crop_tracker"] = tracker
     assert api.get("/transcode/crop/abc").json() == {
-        "crop": {"left": 0.0, "top": 0.13, "width": 1.0, "height": 0.74},
+        "crop": {"left": 0.0, "top": 0.1296, "width": 1.0, "height": 0.7407},
     }
 
 

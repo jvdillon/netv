@@ -82,7 +82,7 @@ from netv.ffmpeg.fast_start import (
     splice_point,
     surround_audio_bitrate,
 )
-from netv.ffmpeg.letterbox import CachedCrop, CropBox, detected_crop, detection_file
+from netv.ffmpeg.letterbox import CachedCrop, CropBox
 from netv.ffmpeg.probe import (
     CachedAudioTrack,
     MediaInfo,
@@ -197,8 +197,11 @@ class TranscodeSession(TypedDict, total=False):
     # The crop every ffmpeg of a VOD session cuts, so its segments share a frame size;
     # for a cut live channel, the crop its current worker cuts.
     crop: CropBox
-    # A live session's black-bar verdicts, from its detector: the picture players show.
+    # The session's black-bar verdicts, from its detector: the picture players show.
     crop_tracker: CropTracker
+    # The process finding black bars (`crop_tracker`): in a live relay's frames, or in a
+    # VOD session's segments.
+    detector: asyncio.subprocess.Process
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -301,8 +304,6 @@ class FastLiveSession(TranscodeSession):
     relay: Relay
     # Set once the source is probed and a worker launches.
     subscription: NotRequired[Subscription]
-    # Set once the source is probed: the process finding black bars (`crop_tracker`).
-    detector: NotRequired[asyncio.subprocess.Process]
     detector_subscription: NotRequired[Subscription]
     master_audio_bitrate: NotRequired[int]
     # The rendition low.m3u8 serves: "up" once the AI Upscale worker caught up.
@@ -484,14 +485,7 @@ async def stop_session(
                 del _url_to_session[session["url"]]
 
     await _terminate_processes(processes)
-    if session.get("is_vod", False) and not _is_archive_url(session["url"]):
-        await asyncio.to_thread(
-            _remember_detected_crop,
-            session["url"],
-            session["dir"],
-            session.get("series_id"),
-            session.get("episode_id"),
-        )
+    await asyncio.to_thread(_remember_picture, session)
     if _is_fast_live(session):
         for subscription in (session.get("subscription"), session.get("detector_subscription")):
             if subscription is not None:
@@ -629,6 +623,8 @@ async def shutdown() -> None:
     _recordings.clear()
     processes += [recording.process for recording in recordings]
     await _terminate_processes(processes)
+    for session in sessions:
+        await asyncio.to_thread(_remember_picture, session)
     relays = {id(r.relay): r.relay for r in recordings}
     relays.update({id(s["relay"]): s["relay"] for s in sessions if _is_fast_live(s)})
     await asyncio.gather(*(relay.close() for relay in relays.values()))
@@ -1258,8 +1254,8 @@ def crop_view(session_id: str, username: str) -> CropBox | None:
         username: Viewer asking; another user's session is not found.
 
     Returns:
-        crop: Picture area as fractions of the output frame, past any crop the encoder
-            applied; None until detection has sampled five seconds.
+        crop: Picture area as fractions of the output frame; None without a detector,
+            or for a cut channel, whose frames are all picture.
 
     Raises:
         HTTPException: 404 when the session is not the viewer's.
@@ -1267,14 +1263,6 @@ def crop_view(session_id: str, username: str) -> CropBox | None:
     session = user_session(session_id, username)
     if session is None:
         raise fastapi.HTTPException(404, "Session not found")
-    if session.get("is_vod") is True:
-        # A tight early box shows a little less picture until it widens; the encoder
-        # cache, which cuts pixels for good, waits the full minute.
-        seen = detected_crop(
-            f"{session['dir']}/{detection_file(playlist_file(session))}",
-            min_samples=5,
-        )
-        return None if seen is None else seen.within(session.get("crop", CropBox()))
     # A cut channel's frames are all picture once re-encoded; until then, playing
     # frames sized before a change would be cropped by the new shape.
     if _is_fast_live(session) and session["plan"].bars == "cut":
@@ -1362,14 +1350,6 @@ async def seek_transcode(
         return {"session_id": session_id, "playlist": f"/transcode/{session_id}/stream.m3u8"}
 
     await _terminate_process(info.process)
-    # The next ffmpeg truncates the detections; keep what this one found.
-    await asyncio.to_thread(
-        _remember_detected_crop,
-        info.url,
-        info.output_dir,
-        info.series_id,
-        info.episode_id,
-    )
 
     # Clear playlist but keep segments (for backward seeks later)
     playlist_file = output_path / "stream.m3u8"
@@ -1432,7 +1412,6 @@ async def seek_transcode(
         audio_passthrough=info.audio_passthrough,
         input_args=proxy.ffmpeg_input_args(url, info.source_id),
         crop=info.crop,
-        detect_bars=encoding.detects_bars,
     )
     i_idx = cmd.index("-i")
     cmd.insert(i_idx, str(seek_time))
@@ -1456,6 +1435,7 @@ async def seek_transcode(
     if not _update_session_process(session_id, process, url=info.url, seek_time=seek_time):
         await _terminate_process(process)
         raise fastapi.HTTPException(404, "Session disappeared during seek")
+    _detect_vod_bars(session_id, encoding)
 
     # Persist seek_offset.
     session_json = output_path / "session.json"
@@ -1469,7 +1449,7 @@ async def seek_transcode(
         except Exception as e:
             log.warning("Failed to update session.json for %s: %s", session_id, e)
 
-    _spawn_background_task(_monitor_seek_ffmpeg(process, session_id))
+    _spawn_background_task(_monitor_vod_ffmpeg(process, session_id, role="Seek"))
 
     if not await _wait_for_playlist(
         playlist_file,
@@ -1789,44 +1769,34 @@ async def _monitor_ffmpeg_stderr(
         done.set()
 
 
-async def _monitor_resume_ffmpeg(
+# A seek or resume stops the ffmpeg it replaces; only the session's own ffmpeg speaks for it.
+async def _monitor_vod_ffmpeg(
     process: asyncio.subprocess.Process,
     session_id: str,
-    url: str,
     *,
+    role: str,
+    stderr_lines: list[str] | None = None,
+    done: asyncio.Event | None = None,
     quick_failure_threshold_sec: float = 10.0,
 ) -> None:
+    """Log a VOD session's ffmpeg until it exits; end the session if it failed at once."""
     start_time = time.time()
-    await _monitor_ffmpeg_stderr(process, session_id)
+    await _monitor_ffmpeg_stderr(process, session_id, stderr_lines, done)
     await process.wait()
-    if process.returncode != 0:
-        log.warning(
-            "Resume ffmpeg exited with code %s for session %s",
-            process.returncode,
-            session_id,
-        )
-        if time.time() - start_time < quick_failure_threshold_sec:
-            log.info("Resume failed quickly, invalidating session %s", session_id)
-            with _transcode_lock:
-                _url_to_session.pop(url, None)
-                session = _transcode_sessions.pop(session_id, None)
-            # Clean up output directory.
-            if session is not None:
-                shutil.rmtree(session["dir"], ignore_errors=True)
-
-
-async def _monitor_seek_ffmpeg(
-    process: asyncio.subprocess.Process,
-    session_id: str,
-) -> None:
-    await _monitor_ffmpeg_stderr(process, session_id)
-    await process.wait()
-    if process.returncode != 0:
-        log.warning(
-            "Seek ffmpeg exited with code %s for session %s",
-            process.returncode,
-            session_id,
-        )
+    with _transcode_lock:
+        session = _transcode_sessions.get(session_id)
+        current = session is not None and session.get("process") is process
+    if not current or process.returncode == 0:
+        return
+    log.warning(
+        "%s ffmpeg exited with code %s for session %s",
+        role,
+        process.returncode,
+        session_id,
+    )
+    if time.time() - start_time < quick_failure_threshold_sec:
+        log.info("%s failed quickly, invalidating session %s", role, session_id)
+        await stop_session(session_id, force=True)
 
 
 def _spawn_background_task(coro: Coroutine[object, object, None]) -> asyncio.Task[None]:
@@ -2242,14 +2212,6 @@ async def _handle_existing_vod_session(
 
     # Resolve HLS master playlist to highest bandwidth variant.
     url = await asyncio.to_thread(resolve_hls_master_playlist, url, snap.source_id)
-    # The ffmpeg that died left its detections; the next one empties the file.
-    await asyncio.to_thread(
-        _remember_detected_crop,
-        url,
-        snap.output_dir,
-        snap.series_id,
-        snap.episode_id,
-    )
 
     media_info = (
         _user_audio(
@@ -2276,7 +2238,6 @@ async def _handle_existing_vod_session(
         audio_passthrough=snap.audio_passthrough,
         input_args=proxy.ffmpeg_input_args(url, snap.source_id),
         crop=snap.crop,
-        detect_bars=encoding.detects_bars,
     )
 
     i_idx = cmd.index("-i")
@@ -2290,7 +2251,7 @@ async def _handle_existing_vod_session(
         await _terminate_process(process)
         return None
 
-    _spawn_background_task(_monitor_resume_ffmpeg(process, existing_id, url))
+    _spawn_background_task(_monitor_vod_ffmpeg(process, existing_id, role="Resume"))
     log.info("Started resume ffmpeg pid=%s for %s", process.pid, existing_id)
 
     deadline = time.monotonic() + resume_segment_wait_timeout_sec
@@ -2309,6 +2270,7 @@ async def _handle_existing_vod_session(
         timeout_sec=resume_wait_timeout_sec,
         sleep=sleep,
     )
+    _detect_vod_bars(existing_id, encoding)
     return _build_session_response(existing_id, snap, playlist_path)
 
 
@@ -2468,7 +2430,6 @@ async def _do_start_transcode(
         audio_passthrough=audio_passthrough,
         input_args=proxy.ffmpeg_input_args(url, source_id),
         crop=crop,
-        detect_bars=encoding.detects_bars,
     )
     passthrough_used = uses_audio_passthrough(media_info, audio_passthrough)
     if old_seek_offset > 0:
@@ -2498,7 +2459,15 @@ async def _do_start_transcode(
 
     stderr_lines: list[str] = []
     stderr_done = asyncio.Event()
-    _spawn_background_task(_monitor_ffmpeg_stderr(process, session_id, stderr_lines, stderr_done))
+    _spawn_background_task(
+        _monitor_vod_ffmpeg(
+            process,
+            session_id,
+            role="Transcode",
+            stderr_lines=stderr_lines,
+            done=stderr_done,
+        ),
+    )
 
     with _transcode_lock:
         _transcode_sessions[session_id] = {
@@ -2586,6 +2555,7 @@ async def _do_start_transcode(
         await stop_session(session_id, force=True)
         raise fastapi.HTTPException(500, "Transcode failed - check server logs for details")
 
+    _detect_vod_bars(session_id, encoding)
     if sub_info:
         get_caption_timestamp_origin(session_id)
 
@@ -2630,16 +2600,21 @@ def _playlist_marker(path: pathlib.Path) -> tuple[int, int, int] | None:
 
 
 def _playlist_segments(path: pathlib.Path) -> set[str]:
+    return set(_listed_segments(path))
+
+
+def _listed_segments(path: pathlib.Path) -> list[str]:
+    """The segments of the playlist at ``path``, in order; none when it is unreadable."""
     try:
-        return {
+        return [
             filename
             for line in path.read_text().splitlines()
             if (filename := line.strip())
             and not filename.startswith("#")
             and pathlib.Path(filename).name == filename
-        }
+        ]
     except OSError:
-        return set()
+        return []
 
 
 def _prepare_encoder_restart(command: list[str], previous_segments: set[str]) -> list[str]:
@@ -2686,7 +2661,7 @@ async def _wait_for_fresh_fast_playlist(
     return False
 
 
-async def _monitor_fast_process(
+async def _monitor_process(
     process: asyncio.subprocess.Process,
     role: str,
     session_id: str,
@@ -2699,14 +2674,14 @@ async def _monitor_fast_process(
     await process.wait()
     with _transcode_lock:
         session = _transcode_sessions.get(session_id)
-        current = session is not None and (
-            process is session.get("process")
-            or (_is_fast_live(session) and process is session.get("detector"))
+        current = session is not None and process in (
+            session.get("process"),
+            session.get("detector"),
         )
     if current:
         log.warning(
-            "Fast-start %s exited for %s (code %s): %s",
-            role,
+            "%s exited for %s (code %s): %s",
+            role.capitalize(),
             session_id,
             process.returncode,
             " | ".join(recent) or "no stderr",
@@ -2985,10 +2960,8 @@ def _retire_session(session: TranscodeSession) -> list[ManagedProcess | None]:
     # The watchdog stops a session it cannot restart; it must finish that stop.
     if task is not None and task is not asyncio.current_task():
         task.cancel()
-    processes: list[ManagedProcess | None] = [session.get("process")]
-    if _is_fast_live(session):
-        processes.append(session.get("detector"))
-    return processes
+    # A cached VOD session's resume launches its next detector.
+    return [session.get("process"), session.pop("detector", None)]
 
 
 async def _start_or_reuse(
@@ -3363,7 +3336,7 @@ async def _launch_worker(
             session["audio_info"] = source
             session["audio_passthrough"] = uses_audio_passthrough(source, plan.audio_passthrough)
             session["master_audio_bitrate"] = surround_audio_bitrate(source, plan.audio_passthrough)
-        _spawn_background_task(_monitor_fast_process(process, role, session_id))
+        _spawn_background_task(_monitor_process(process, role, session_id))
         # Each relay gets a detector: a reconnect's new relay ends the old one's input.
         if fresh_relay and plan.bars != "show":
             _spawn_background_task(_launch_detector(session_id, session))
@@ -3387,32 +3360,50 @@ async def _launch_worker(
     return process
 
 
-# It starts from the relay's earliest keyframe: the seconds a shape must hold before it
-# is cropped are often already buffered. It probes that replay for the frame size, a
-# second at a time as it grows: some H.264 channels send their parameter sets seconds
-# into the stream, so the worker's one-keyframe sample can lack them.
+def _detect_vod_bars(session_id: str, encoding: _VodEncoding) -> None:
+    """Follow a VOD session's black bars, unless shown or already followed."""
+    with _transcode_lock:
+        session = _transcode_sessions.get(session_id)
+        if (
+            session is None
+            or not encoding.detects_bars
+            or _is_process_alive(session.get("detector"))
+        ):
+            return
+    _spawn_background_task(_launch_detector(session_id, session))
+
+
+# A live detector starts from the relay's earliest keyframe: the seconds a shape must
+# hold before it is cropped are often already buffered. It probes that replay for the
+# frame size, a second at a time as it grows: some H.264 channels send their parameter
+# sets seconds into the stream, so the worker's one-keyframe sample can lack them. A VOD
+# session's detector reads its segments, a copied stream's included, whose frames its
+# ffmpeg never decodes.
 async def _launch_detector(
     session_id: str,
-    session: FastLiveSession,
+    session: TranscodeSession,
     *,
     size_attempts: int = 10,
     sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
 ) -> None:
-    """Follow the relay's black bars in a process of its own."""
-    stream = session["relay"]
+    """Follow the session's black bars in a process of its own."""
     path = pathlib.Path(session["dir"]) / "detector.ts"
     for attempt in range(size_attempts):
         if attempt:
             await sleep(1.0)
-        history = stream.history()
-        replay = keyframe_replay(history, earliest=True) or history
-        received = stream.stats.bytes_received
-        await asyncio.to_thread(path.write_bytes, replay)
+        if _is_fast_live(session):
+            stream = session["relay"]
+            history = stream.history()
+            sample = keyframe_replay(history, earliest=True) or history
+            received = stream.stats.bytes_received
+        else:
+            sample, received = await asyncio.to_thread(_first_segment, session["dir"]), 0
+        await asyncio.to_thread(path.write_bytes, sample)
         source = await asyncio.to_thread(probe_segment, str(path))
         if source is not None and source.width and source.height:
             break
     else:
-        log.warning("Fast-start session %s finds no bars: no frame size was probed", session_id)
+        log.warning("Session %s finds no bars: no frame size was probed", session_id)
         return
     process = await _launch_ffmpeg(
         detector_command(),
@@ -3431,21 +3422,77 @@ async def _launch_detector(
         if current:
             session["detector"] = process
             session["crop_tracker"] = tracker
-            session["detector_subscription"] = stream.subscribe(
-                process.stdin,
-                replay=_since(stream, replay, received),
-            )
+            if _is_fast_live(session):
+                stream = session["relay"]
+                session["detector_subscription"] = stream.subscribe(
+                    process.stdin,
+                    replay=_since(stream, sample, received),
+                )
     if not current:
         # The session stopped while the detector launched.
         await _terminate_process(process)
         return
-    _spawn_background_task(_monitor_fast_process(process, "bar detector", session_id))
+    _spawn_background_task(_monitor_process(process, "bar detector", session_id))
     _spawn_background_task(_follow_detections(session_id, session, process, tracker))
+    if not _is_fast_live(session):
+        _spawn_background_task(_feed_segments(session_id, session, process))
+
+
+def _first_segment(directory: str) -> bytes:
+    """The first segment a VOD session's playlist lists; empty before one is readable."""
+    names = _listed_segments(pathlib.Path(directory) / "stream.m3u8")
+    try:
+        return (pathlib.Path(directory) / names[0]).read_bytes() if names else b""
+    except OSError:
+        return b""
+
+
+async def _feed_segments(
+    session_id: str,
+    session: TranscodeSession,
+    process: asyncio.subprocess.Process,
+    *,
+    poll_interval_sec: float = 1.0,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+) -> None:
+    """Write each segment the session's playlist lists, once, to the detector's stdin."""
+    stdin = process.stdin
+    if stdin is None:
+        raise ValueError("Expected process.stdin is not None.")
+    playlist = pathlib.Path(session["dir"]) / "stream.m3u8"
+    fed: set[str] = set()
+    try:
+        while process.returncode is None:
+            with _transcode_lock:
+                if _transcode_sessions.get(session_id) is not session:
+                    return
+            for name in await asyncio.to_thread(_listed_segments, playlist):
+                if name in fed:
+                    continue
+                fed.add(name)
+                segment = await asyncio.to_thread(_read_segment, playlist.parent / name)
+                if segment is None:
+                    continue
+                stdin.write(segment)
+                await stdin.drain()
+            await sleep(poll_interval_sec)
+    except OSError:  # The detector exited.
+        return
+    finally:
+        stdin.close()
+
+
+def _read_segment(path: pathlib.Path) -> bytes | None:
+    """The segment at ``path``; None once a seek deleted it."""
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
 
 
 async def _follow_detections(
     session_id: str,
-    session: FastLiveSession,
+    session: TranscodeSession,
     process: asyncio.subprocess.Process,
     tracker: CropTracker,
 ) -> None:
@@ -3457,19 +3504,24 @@ async def _follow_detections(
         if (detection := reader.feed(line)) is None:
             continue
         tracker.feed(detection)
-        with _transcode_lock:
-            if _transcode_sessions.get(session_id) is not session:
-                return
-            cutter = _cutter(session)
-            if (None if cutter is None else cutter.picture) == session.get("crop"):
-                continue
-            # A replacement already under way, the watchdog's or a cut, cuts the
-            # picture current when it launches; the next keyframe checks again.
-            recovery, held = session["live_recovery"].hold("pipeline")
-            if not held:
-                continue
+        if _is_fast_live(session) and _recut_due(session_id, session):
+            _spawn_background_task(_recut(session_id, session))
+
+
+def _recut_due(session_id: str, session: FastLiveSession) -> bool:
+    """Whether a cut channel's worker must re-encode at its tracker's new picture."""
+    with _transcode_lock:
+        if _transcode_sessions.get(session_id) is not session:
+            return False
+        cutter = _cutter(session)
+        if (None if cutter is None else cutter.picture) == session.get("crop"):
+            return False
+        # A replacement already under way, the watchdog's or a cut, cuts the picture
+        # current when it launches; the next keyframe checks again.
+        recovery, held = session["live_recovery"].hold("pipeline")
+        if held:
             session["live_recovery"] = recovery
-        _spawn_background_task(_recut(session_id, session))
+        return held
 
 
 def _grid_offset(replay: bytes) -> float:
@@ -3569,7 +3621,7 @@ async def _switch_worker(
         if process.stdin is None:
             raise ValueError("Expected process.stdin is not None.")
         subscription = stream.subscribe(process.stdin, replay=_since(stream, replay, received))
-        _spawn_background_task(_monitor_fast_process(process, role, session_id))
+        _spawn_background_task(_monitor_process(process, role, session_id))
         if not (
             await _wait_for_fresh_fast_playlist(directory, f"{output}.m3u8", process, None)
             and await _caught_up(directory, playlist_file(session), f"{output}.m3u8", process)
@@ -3678,16 +3730,23 @@ def _user_audio(media_info: MediaInfo | None, username: str) -> MediaInfo | None
     return with_audio_language(media_info, _audio_lang(username))
 
 
-def _remember_detected_crop(
-    url: str,
-    directory: str,
-    series_id: int | None,
-    episode_id: int | None,
-) -> None:
-    """Cache the picture area a VOD transcode detected, for its later transcodes."""
-    crop = detected_crop(f"{directory}/{detection_file('stream.m3u8')}")
-    if crop is not None:
-        remember_crop(url, crop, series_id=series_id, episode_id=episode_id)
+# An archive's URL names one airing, which no later transcode plays.
+def _remember_picture(session: TranscodeSession) -> None:
+    """Cache the widest picture a VOD session's detector approved, for later transcodes."""
+    tracker = session.get("crop_tracker")
+    if (
+        not session.get("is_vod", False)
+        or _is_archive_url(session["url"])
+        or tracker is None
+        or (widest := tracker.widest) is None
+    ):
+        return
+    remember_crop(
+        session["url"],
+        widest.inside(session.get("crop", CropBox())),
+        series_id=session.get("series_id"),
+        episode_id=session.get("episode_id"),
+    )
 
 
 def _admit(session_id: str, username: str) -> None:

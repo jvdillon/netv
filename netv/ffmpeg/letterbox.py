@@ -1,23 +1,14 @@
-"""Black-bar detection: where the picture sits in its frame, and the crop that keeps it.
+"""Crop boxes: where the picture sits in its frame, as fractions of the frame.
 
-A file's transcode samples one decoded frame a second through ``cropdetect`` into a
-detection file beside its playlist (``detection_file``). Frames are scaled to a fixed
-grid first, so a detected box is a fraction of the frame, whatever the resolution. Live
-channels follow their detections with ``dynamic_crop`` instead.
+``dynamic_crop`` finds them from a session's detections.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final, TypedDict
+from typing import TypedDict
 
 import math
-import pathlib
-import re
-
-
-# Frames are sampled on this square grid, so detections read as fractions of the frame.
-_GRID: Final = 1000
 
 
 class CachedCrop(TypedDict):
@@ -73,6 +64,23 @@ class CropBox:
             (self.top + self.height - outer.top) / outer.height,
         )
 
+    def inside(self, outer: CropBox) -> CropBox:
+        """This box, given as fractions of ``outer``, as fractions of the whole frame.
+
+        Args:
+            outer: The part of the frame this box was found in, such as a crop the
+                encoder applied.
+
+        Returns:
+            box: The same picture area of the uncropped frame; ``within`` undoes it.
+        """
+        return _box(
+            outer.left + self.left * outer.width,
+            outer.top + self.top * outer.height,
+            outer.left + (self.left + self.width) * outer.width,
+            outer.top + (self.top + self.height) * outer.height,
+        )
+
     def pixels(
         self,
         width: int,
@@ -110,99 +118,6 @@ class CropBox:
         )
 
 
-def detection_file(playlist: str) -> str:
-    """The name of the detections for the frames of ``playlist``, beside it."""
-    return f"{pathlib.PurePath(playlist).stem}.cropdetect.txt"
-
-
-def detection_args(
-    path: str,
-    hw_frames: str,
-    *,
-    is_10bit: bool = False,
-) -> list[str]:
-    """An extra ffmpeg output sampling a decoded frame a second for black bars.
-
-    Each sample holds every picture edge seen so far: a file's picture is fixed.
-
-    Args:
-        path: Detection file to write.
-        hw_frames: ``-hwaccel_output_format`` of the decoded frames; "" for system memory.
-        is_10bit: Whether VAAPI or QSV surfaces hold 10-bit frames.
-
-    Returns:
-        args: Output options to place before the command's main output.
-    """
-    # Cropdetect reads pixels in system memory; ffmpeg has no GPU version of it.
-    download = {
-        "cuda": (
-            f"scale_cuda={_GRID}:{_GRID}:interp_algo=nearest:format=nv12,hwdownload,format=nv12,"
-        ),
-        "": "",
-    }.get(hw_frames, f"hwdownload,format={'p010le' if is_10bit else 'nv12'},")
-    scale = "" if hw_frames == "cuda" else f"scale={_GRID}:{_GRID}:flags=neighbor,"
-    # direct=1: ffmpeg otherwise buffers ~32 KB (minutes of samples) before writing, while
-    # players read the file as the transcode runs.
-    chain = (
-        f"fps=1,{download}{scale}cropdetect=skip=0,"
-        f"metadata=mode=print:direct=1:file={_quoted(path)}"
-    )
-    # -filter:v, not -vf: callers find the main output's filters by "-vf".
-    return ["-map", "0:v:0", "-filter:v", chain, "-f", "null", "-"]
-
-
-def detected_crop(
-    path: str,
-    *,
-    min_samples: int = 60,
-    tail_bytes: int = 1 << 16,
-) -> CropBox | None:
-    """The picture area a file's cumulative detections found, once it has sampled enough.
-
-    Args:
-        path: Detection file.
-        min_samples: Samples (seconds of video) needed before the box is trusted;
-            dark opening scenes understate the picture.
-        tail_bytes: How much of the file's end is read.
-
-    Returns:
-        crop: The picture area, or None before enough samples, for an all-black
-            picture, or without readable detections.
-    """
-    samples = _samples(path, tail_bytes=tail_bytes)
-    if not samples or samples[-1][0] + 1 < min_samples:
-        return None
-    return samples[-1][1]
-
-
-def _samples(path: str, *, tail_bytes: int) -> list[tuple[int, CropBox | None]]:
-    """Whole samples at the end of the file: frame number and picture (None for none)."""
-    try:
-        with open(path, "rb") as detections:
-            size = detections.seek(0, 2)
-            detections.seek(max(0, size - tail_bytes))
-            text = detections.read().decode(errors="replace")
-    except OSError:
-        return []
-    blocks = text.split("frame:")
-    # The first block is cut mid-sample when the tail starts inside the file; ffmpeg may
-    # also be mid-write on the last.
-    samples: list[tuple[int, CropBox | None]] = []
-    for block in blocks[1:] if size <= tail_bytes else blocks[2:]:
-        values = dict(re.findall(r"lavfi\.cropdetect\.(x1|x2|y1|y2)=(\d+)", block))
-        frame = re.match(r"(\d+)", block)
-        if len(values) < 4 or frame is None:
-            continue
-        x1, x2, y1, y2 = (int(values[key]) for key in ("x1", "x2", "y1", "y2"))
-        picture = (
-            None
-            if x1 > x2 or y1 > y2
-            else _snapped(x1 / _GRID, y1 / _GRID, (x2 + 1) / _GRID, (y2 + 1) / _GRID)
-        )
-        samples.append((int(frame[1]), picture))
-    return samples
-
-
 def _box(left: float, top: float, right: float, bottom: float) -> CropBox:
     # Rounded so boxes compare and serialize without float noise.
     return CropBox(
@@ -237,9 +152,3 @@ def _span(start: float, length: float, size: int, *, step: int) -> tuple[int, in
     first = math.floor(start * size / step) * step
     last = min(size, math.ceil((start + length) * size / step) * step)
     return first, last
-
-
-def _quoted(value: str) -> str:
-    """Quote ``value`` for an option of one filter in an ffmpeg filtergraph."""
-    quoted = "'" + value.replace("'", "'\\''") + "'"
-    return "".join(f"\\{c}" if c in "\\'[],;" else c for c in quoted)

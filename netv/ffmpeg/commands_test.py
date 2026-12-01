@@ -25,7 +25,7 @@ from netv.ffmpeg.commands import (
     http_reconnect_args,
     limit_live_video_bitrate,
 )
-from netv.ffmpeg.letterbox import CropBox, detection_args, detection_file
+from netv.ffmpeg.letterbox import CropBox
 from netv.ffmpeg.letterbox_test import SCOPE
 from netv.ffmpeg.probe import MediaInfo, SubtitleStream
 from netv.ffmpeg.probe_test import media_info, option, save_home_lineup
@@ -646,11 +646,6 @@ class TestHlsAssemblyContract:
             if not is_vod:
                 expected += ["-segment_list_flags", "+live"]
             expected += [f"/output/sub{number}_%06d.vtt"]
-        if is_vod and (engine is not None or not has_media):
-            expected += detection_args(
-                "/output/stream.cropdetect.txt",
-                hw_frames="",
-            )
         expected += [
             "-map",
             "0:v:0",
@@ -2426,7 +2421,6 @@ class TestCrop:
         assert "-hwaccel" not in cmd
         assert _vf(cmd).startswith("fps=source_fps,crop=1920:800:0:140,")
         assert _vf(cmd).endswith(scale)
-        assert cmd[cmd.index("-filter:v") + 1] == _detect("")[3]
 
 
 class TestCropUpscale:
@@ -2478,73 +2472,6 @@ class TestCropUpscale:
         assert _vf(_cropped(media, hw="nvenc+software", crop=None)).endswith(
             "scale_cuda=w=-2:h=1080",
         )
-
-
-def _detect(frames: str, *, is_10bit: bool = False) -> list[str]:
-    return detection_args(
-        "/out/stream.cropdetect.txt",
-        hw_frames=frames,
-        is_10bit=is_10bit,
-    )
-
-
-class TestDetection:
-    def test_re_encodes_detect_bars_in_an_output_before_the_main_one(self):
-        cmd = _cropped(_letterboxed(crop=None), crop=None, is_vod=True)
-        detect = _detect("")
-        start = cmd.index("-filter:v") - 2
-        assert cmd[start : start + len(detect) + 2] == [*detect, "-map", "0:v:0"]
-
-    def test_live_re_encodes_detect_nothing(self):
-        # The sampling branch stalled live GPU encoders.
-        assert "-filter:v" not in _cropped(_letterboxed(crop=None), crop=None, is_vod=False)
-
-    def test_detections_sit_beside_the_playlist(self):
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            "software",
-            "/out",
-            True,
-            input_args=(),
-            playlist="up.m3u8",
-        )
-        assert "file=\\'/out/up.cropdetect.txt\\'" in cmd[cmd.index("-filter:v") + 1]
-        assert cmd[-1] == "/out/up.m3u8"
-
-    def test_a_command_may_skip_detection(self):
-        cmd = build_hls_ffmpeg_cmd(
-            "input",
-            "software",
-            "/out",
-            True,
-            input_args=(),
-            detect_bars=False,
-        )
-        assert "-filter:v" not in cmd
-
-    def test_stream_copies_detect_nothing(self):
-        assert "-filter:v" not in _cropped(media_info(), crop=None)
-
-    @pytest.mark.parametrize(
-        ("hw", "codec", "frames"),
-        [
-            ("software", "hevc", ""),
-            ("nvenc+software", "h264", "cuda"),
-            ("vaapi", "hevc", "vaapi"),
-            ("qsv", "hevc", "qsv"),
-        ],
-    )
-    def test_detection_reads_the_decoder_s_frames(
-        self,
-        fake_run: FakeRun,
-        hw: HwAccel,
-        codec: str,
-        frames: str,
-    ):
-        _gpu(fake_run)
-        media = _letterboxed(crop=None, video_codec=codec, interlaced=True, is_10bit=True)
-        cmd = _cropped(media, hw=hw, crop=None)
-        assert cmd[cmd.index("-filter:v") + 1] == _detect(frames, is_10bit=True)[3]
 
 
 def _probed_size(path: Path) -> list[str]:
@@ -2609,7 +2536,6 @@ def test_letterboxed_source_encodes_without_its_bars(
     )
     subprocess.run(cmd, check=True)
     assert _probed_size(tmp_path / "seg000.ts") == [size]
-    assert (tmp_path / detection_file("stream.m3u8")).exists()
 
 
 if __name__ == "__main__":

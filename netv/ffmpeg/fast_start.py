@@ -224,7 +224,6 @@ def recorder_command(
         True,
         allow_upscale=False,
         input_args=(),
-        detect_bars=False,
     )
     # Stop reading when the program ends; ffmpeg then closes the playlist.
     cmd[cmd.index("-i") : cmd.index("-i")] = ["-f", "mpegts", "-t", str(int(seconds))]

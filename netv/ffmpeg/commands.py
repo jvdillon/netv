@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from itertools import pairwise
 from typing import Final
 
 import logging
@@ -14,7 +13,7 @@ import tempfile
 from netv import cache
 from netv.cache import HwAccel, ServerSettings
 from netv.ffmpeg import probe
-from netv.ffmpeg.letterbox import CropBox, detection_args, detection_file
+from netv.ffmpeg.letterbox import CropBox
 from netv.ffmpeg.probe import MediaInfo, SubtitleStream
 
 
@@ -255,7 +254,6 @@ def build_hls_ffmpeg_cmd(
     vod_read_burst_sec: int = 120,
     crop: CropBox | None = None,
     playlist: str = "stream.m3u8",
-    detect_bars: bool = True,
 ) -> list[str]:
     """Build ffmpeg command for HLS transcoding.
 
@@ -282,8 +280,7 @@ def build_hls_ffmpeg_cmd(
             before reading holds to real time.
         crop: Picture area to cut from the probed frames (``encoder_crop``, or a live
             channel's detected picture); it is never copied around.
-        playlist: Output playlist name; its detections sit beside it.
-        detect_bars: Whether a re-encode samples its frames for black bars.
+        playlist: Output playlist name.
 
     Returns:
         cmd: FFmpeg arguments.
@@ -444,21 +441,6 @@ def build_hls_ffmpeg_cmd(
         if not is_vod:
             cmd.extend(["-segment_list_flags", "+live"])
         cmd.append(f"{output_dir}/sub{i}_%06d.vtt")
-
-    # A copied stream is never decoded, so it has no frames to look for bars in. Live
-    # channels skip detection: its sampling branch stalled live GPU encoders.
-    if detect_bars and is_vod and not copy_video:
-        hw_frames = next(
-            (value for flag, value in pairwise(video_pre) if flag == "-hwaccel_output_format"),
-            "",
-        )
-        cmd.extend(
-            detection_args(
-                f"{output_dir}/{detection_file(playlist)}",
-                hw_frames=hw_frames,
-                is_10bit=bool(probed and probed.is_10bit),
-            ),
-        )
 
     # Stream mapping + video + audio.
     audio_index = media_info.audio_index if media_info else None

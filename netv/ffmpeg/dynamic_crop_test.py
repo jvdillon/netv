@@ -40,6 +40,21 @@ def test_the_whole_frame_shows_until_a_shape_holds():
     assert _tracker([_SCOPE] * 3).picture == _SCOPE_BOX
 
 
+def test_the_widest_picture_spans_every_shape_detections_approved():
+    """Later transcodes cut no picture any approved shape showed."""
+    assert CropTracker(width=1920, height=1080).widest is None
+    # The whole frame a tracker starts from was never detected.
+    assert _tracker([_SCOPE] * 3).widest == _SCOPE_BOX
+    tracker = _tracker([_SCOPE] * 3 + [_PILLAR] * 3)
+    assert tracker.picture == CropBox(left=0.125, width=0.75)
+    assert tracker.widest == CropBox()
+    assert _tracker([_FULL] * 2 + [_SCOPE] * 3).widest == CropBox()
+    flat = CropBox(top=round(21 / 1080, 4), height=round(1038 / 1080, 4))
+    assert _tracker([_SCOPE] * 3 + [_FLAT] * 3).widest == flat
+    unlisted = _tracker([_UNLISTED] * 41)
+    assert unlisted.widest == _UNLISTED_BOX
+
+
 def test_cropdetect_s_jitter_is_the_same_shape():
     """Edges within a few pixels of a standard shape are that shape, exactly."""
     assert _tracker([(0, 138, 1920, 804), (2, 141, 1916, 798), _SCOPE]).picture == _SCOPE_BOX

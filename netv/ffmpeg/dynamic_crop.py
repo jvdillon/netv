@@ -1,4 +1,4 @@
-"""Live black-bar cropping: the picture shape a live channel's detections settle on.
+"""Black-bar cropping: the picture shape a stream's detections settle on.
 
 A port of the core of mpv's dynamic-crop script
 (https://github.com/Ashyni/mpv-scripts/blob/master/dynamic-crop.lua): a detection
@@ -82,7 +82,7 @@ class DetectionReader:
 
 
 class CropTracker:
-    """Follows one live stream's detections to the crop to show."""
+    """Follows one stream's detections to the crop to show."""
 
     def __init__(self, *, width: int, height: int) -> None:
         """Start from the whole frame.
@@ -94,6 +94,8 @@ class CropTracker:
         self._width, self._height = width, height
         self._approved: _Box = (0, 0, width, height)
         self._seen: set[_Box] = {self._approved}
+        # Every shape detections approved; the whole frame starts approved undetected.
+        self._approvals: set[_Box] = set()
         # The last detection's shape (None for other boxes) and timestamp.
         self._previous: tuple[_Box | None, float] | None = None
         # An unseen standard shape being held, and the timestamp its hold started.
@@ -109,7 +111,21 @@ class CropTracker:
     @property
     def picture(self) -> CropBox:
         """The crop to show, as fractions of the frame."""
-        x, y, w, h = self._approved
+        return self._fractions(self._approved)
+
+    @property
+    def widest(self) -> CropBox | None:
+        """The box spanning every shape detections approved; None before one was."""
+        if not self._approvals:
+            return None
+        x = min(box[0] for box in self._approvals)
+        y = min(box[1] for box in self._approvals)
+        right = max(box[0] + box[2] for box in self._approvals)
+        bottom = max(box[1] + box[3] for box in self._approvals)
+        return self._fractions((x, y, right - x, bottom - y))
+
+    def _fractions(self, box: _Box) -> CropBox:
+        x, y, w, h = box
         return CropBox(
             left=round(x / self._width, 4),
             top=round(y / self._height, 4),
@@ -135,14 +151,13 @@ class CropTracker:
         shape, listed = found
         if shape in self._seen:
             if previous is not None and previous[0] == shape:
-                self._approved = shape
+                self._approve(shape)
         elif not listed:
             self._hold_unlisted(shape, detection.pts, 0.0 if gap is None or jumped else gap)
         elif self._candidate is None or self._candidate[0] != shape or jumped:
             self._candidate = (shape, detection.pts)
         elif detection.pts - self._candidate[1] >= _HOLD_SEC:
-            self._seen.add(shape)
-            self._approved = shape
+            self._approve(shape)
 
     def _hold_unlisted(self, shape: _Box, pts: float, held: float) -> None:
         """Credit ``shape`` with the ``held`` seconds since the last detection."""
@@ -151,8 +166,12 @@ class CropTracker:
         while unlisted[0][0] <= pts - _UNLISTED_WINDOW_SEC:
             unlisted.popleft()
         if sum(seconds for _, seconds, box in unlisted if box == shape) >= _UNLISTED_HOLD_SEC:
-            self._seen.add(shape)
-            self._approved = shape
+            self._approve(shape)
+
+    def _approve(self, shape: _Box) -> None:
+        self._seen.add(shape)
+        self._approvals.add(shape)
+        self._approved = shape
 
     def _shape(self, d: Detection) -> tuple[_Box, bool] | None:
         """The picture ``d`` shows, as its exact box, and whether it is a standard shape."""
