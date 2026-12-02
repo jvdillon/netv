@@ -113,6 +113,7 @@ async function player({
   embeddedCaptions = false,
   crop = null,
   cropReady = null,
+  resumePosition = 0,
 } = {}) {
   isVod = isVod || catchup;
   const elements = new Map();
@@ -265,6 +266,7 @@ async function player({
       captionsEnabled,
       ccLang,
       sourceId: "provider",
+      serverResumePosition: resumePosition,
       isHttps: false,
     },
     location: {
@@ -380,6 +382,7 @@ async function player({
           duration: isVod ? 3600 : 0,
           subtitles: [],
           seek_offset: seekOffset,
+          transcoded_duration: transcodedDuration,
           playlist: `/transcode/${id}/${isVod ? "stream" : "low"}.m3u8${
             !isVod && startGeneration ? `?generation=${startGeneration}` : ""
           }`,
@@ -1445,6 +1448,45 @@ test("user archive seek cancels a pending sub-minute startup skip", async () => 
   await p.pollHealth();
   assert.equal(p.video.currentTime, 0);
   assert.deepEqual(p.errors, []);
+});
+
+test("a movie's transcode starts at its saved position", async () => {
+  // The server's playlist begins there, so playback starts at its first segment.
+  const p = await player({ isVod: true, resumePosition: 600, seekOffset: 600 });
+  const start = p.calls.find((call) => call.url.startsWith("/transcode/start?"));
+  assert.equal(
+    new URL(start.url, "http://netv.test").searchParams.get("position"),
+    "600",
+  );
+  assert.equal(p.video.currentTime, 0);
+  assert.equal(
+    p.calls.some((call) => call.url.startsWith("/transcode/seek/")),
+    false,
+  );
+});
+
+test("a movie's transcode shared from elsewhere is sought to the saved position", async () => {
+  // Another viewer's running transcode plays where it is; this page seeks.
+  const p = await player({ isVod: true, resumePosition: 600, transcodedDuration: 60 });
+  assert.ok(p.calls.some((call) => call.url === "/transcode/seek/session1?time=600"));
+});
+
+test("a movie played directly resumes at its saved position", async () => {
+  const p = await player({ isVod: true, direct: true, resumePosition: 600 });
+  assert.equal(p.video.currentTime, 600);
+  assert.equal(
+    p.calls.some((call) => call.url.startsWith("/transcode/start?")),
+    false,
+  );
+});
+
+test("an archive opens at its own start, not a saved position", async () => {
+  const p = await player({ catchup: true, resumePosition: 600 });
+  const start = p.calls.find((call) => call.url.startsWith("/transcode/start?"));
+  assert.equal(
+    new URL(start.url, "http://netv.test").searchParams.get("position"),
+    null,
+  );
 });
 
 test("cancelling a scrub restores the displayed position without seeking", async () => {

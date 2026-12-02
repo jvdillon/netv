@@ -776,6 +776,20 @@ def test_a_start_can_ask_to_be_answered_at_the_first_segment(
     assert start_recorder.options[0].get("min_segments") == expected
 
 
+@pytest.mark.parametrize(("query", "expected"), [({}, 0.0), ({"position": "600.5"}, 600.5)])
+def test_a_start_asks_where_a_movie_plays_from(
+    auth_client: TestClient,
+    start_recorder: _StartRecorder,
+    query: dict[str, str],
+    expected: float,
+):
+    response = auth_client.get("/transcode/start", params=_start("http://provider/m", **query))
+    assert response.status_code == 200
+    assert start_recorder.options[0].get("position") == expected
+    negative = auth_client.get("/transcode/start", params=_start("http://p/m", position="-1"))
+    assert negative.status_code == 422
+
+
 @pytest.mark.parametrize("value", ["0", "3"])
 def test_a_start_cannot_ask_for_other_segment_counts(
     auth_client: TestClient,

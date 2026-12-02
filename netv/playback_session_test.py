@@ -263,7 +263,9 @@ async def test_aac_client_does_not_reuse_dolby_session(
     old = FakeProcess(exit_code=None)
     existing_session(tmp_path / "old", old, audio_passthrough=True, now=clock.now)
     transcode._transcode_sessions["old"].update(is_vod=True, seek_offset=12.0)
-    task = asyncio.create_task(transcode.start_transcode("stream", "movie", username="viewer"))
+    task = asyncio.create_task(
+        transcode.start_transcode("stream", "movie", username="viewer", position=12.0),
+    )
     result = await serve_transcode(launcher, task)
     assert result["session_id"] != "old"
     assert old.signals == ["TERM"]

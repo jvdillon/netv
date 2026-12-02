@@ -641,16 +641,26 @@
     }
   }
 
+  // Where a movie or episode resumes: this page's last saved position, else the server's.
+  // An archive opens at its own start instead.
+  function resumePosition() {
+    if (!cfg.isVod || cfg.catchup) return 0;
+    const saved = lastSavedPosition || cfg.serverResumePosition || 0;
+    return saved > 5 ? saved : 0;
+  }
+
+  // A transcode starts where the player asked, so its playlist begins there; one shared
+  // with another viewer plays where it is, and is sought to the position.
   function restorePosition() {
-    if (!cfg.isVod) return;
-    const savedTime = cfg.serverResumePosition;
-    if (!savedTime || savedTime <= 5) return;
-    if (transcodedDuration < 30) return;
-    const rangeStart = seekOffset;
-    const rangeEnd = seekOffset + Math.max(0, transcodedDuration - 10);
-    if (savedTime < rangeStart) return;
-    const targetTime = Math.min(savedTime, rangeEnd);
-    video.currentTime = targetTime - seekOffset;
+    const saved = resumePosition();
+    if (!saved) return;
+    if (!transcodeSessionId) {
+      video.currentTime = saved;
+      return;
+    }
+    if (saved >= seekOffset && saved <= seekOffset + transcodedDuration)
+      video.currentTime = saved - seekOffset;
+    else handleSeekToPosition(saved);
   }
 
   function setupPositionTracking() {
@@ -1352,6 +1362,8 @@
       if (cfg.sourceId) url += `&source_id=${encodeURIComponent(cfg.sourceId)}`;
       // This player holds live playback for its own lead (playWhenBuffered).
       if (!cfg.isVod) url += "&min_segments=1";
+      const position = resumePosition();
+      if (position) url += `&position=${position}`;
       const data = await transcodeSession.start(url);
       if (!data) return;
       transcodeSessionId = data.session_id;

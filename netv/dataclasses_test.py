@@ -11,9 +11,9 @@ from netv.epg import Program
 from netv.ffmpeg.probe import MediaInfo, SubtitleStream
 from netv.ffmpeg.transcode import (
     _FastLivePlan,
-    _SeekSessionInfo,
-    _SessionSnapshot,
     _StartupGuard,
+    _VodEncoding,
+    _VodPlan,
 )
 from netv.gateway_catalog import CatalogSnapshot, GatewayStream
 from netv.handoff import Channel, HandoffPolicy, _Watch
@@ -49,19 +49,17 @@ from netv.xtream import XtreamClient
         (MediaInfo(video_codec="", audio_codec="", pix_fmt=""), "height"),
         (SubtitleStream(index=0, lang="eng", name="English"), "name"),
         (
-            _SessionSnapshot(output_dir="d", process=None, seek_offset=0, subtitles=[], duration=0),
-            "seek_offset",
-        ),
-        (
-            _SeekSessionInfo(
-                url="url",
-                output_dir="d",
-                process=None,
-                subtitles=[],
-                series_id=None,
-                episode_id=None,
+            _VodPlan(
+                encoding=_VodEncoding(
+                    hw="software",
+                    max_resolution="1080p",
+                    quality="high",
+                    bars="cut",
+                ),
+                probes=True,
+                deinterlace_fallback=True,
             ),
-            "url",
+            "probes",
         ),
         (
             _FastLivePlan(

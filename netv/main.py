@@ -2056,6 +2056,7 @@ async def transcode_start(
     bandwidth_saver: bool = False,
     audio_passthrough: bool = False,  # `client` decodes AC-3/E-AC-3.
     min_segments: Annotated[int, Query(ge=1, le=2)] = 2,
+    position: Annotated[float, Query(ge=0)] = 0.0,
 ):
     """Start a transcode session and return its identifier.
 
@@ -2073,6 +2074,7 @@ async def transcode_start(
         audio_passthrough: Whether the client decodes Dolby audio.
         min_segments: Live segments to wait for: 1 for a client that holds its own
             buffer before playing (the web player), else 2.
+        position: Seconds into a movie or episode to start at, such as its saved position.
     """
     username = user.get("sub", "")
     # The server opens this URL, so it must be one a player page issued to this
@@ -2103,6 +2105,7 @@ async def transcode_start(
         is_disconnected=request.is_disconnected,
         audio_passthrough=audio_passthrough,
         min_segments=min_segments,
+        position=position,
     )
     if content_type == "live" and await request.is_disconnected():
         # A reload disconnects the old page's request: end only its viewing.
