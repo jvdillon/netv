@@ -20,8 +20,9 @@ import re
 from netv.ffmpeg.letterbox import CropBox
 
 
-# Picture shapes films and TV are framed in, from dynamic-crop; 2.06 is Sundance TV's.
-_RATIOS: Final = (2.76, 2.55, 24 / 9, 2.4, 2.39, 2.35, 2.2, 2.1, 2.06, 2.0, 1.9, 1.85, 16 / 9)
+# Picture shapes films and TV are framed in, from dynamic-crop; 2.06 is Sundance TV's,
+# 2.36 MGM+'s. A shape matches the first within _MARGIN, so 2.35 precedes 2.36.
+_RATIOS: Final = (2.76, 2.55, 24 / 9, 2.4, 2.39, 2.35, 2.36, 2.2, 2.1, 2.06, 2.0, 1.9, 1.85, 16 / 9)
 _PILLAR_RATIOS: Final = (5 / 3, 1.5, 1.43, 4 / 3, 1.25)
 # Slack in pixels for an edge or size to match: dynamic-crop's round times tolerance.
 _MARGIN: Final = 4

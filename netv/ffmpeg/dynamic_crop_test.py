@@ -106,6 +106,17 @@ def test_a_2_06_letterbox_is_a_standard_shape():
     assert _tracker([(0, 74, 1920, 932)] * 3).picture == _SUNDANCE_BOX
 
 
+_MGM_BOX = CropBox(top=round(133 / 1080, 4), height=round(814 / 1080, 4))
+
+
+def test_a_2_36_letterbox_is_a_standard_shape():
+    """MGM+ airs scope films at 2.36:1, between the 2.35 and 2.39 shapes."""
+    assert _tracker([(0, 134, 1920, 812)] * 3).picture == _MGM_BOX
+    # A 2.35 film's jitter is still 2.35.
+    flat_scope = CropBox(top=round(131 / 1080, 4), height=round(818 / 1080, 4))
+    assert _tracker([(0, 132, 1920, 816)] * 3).picture == flat_scope
+
+
 def test_the_thinner_bar_is_both_bars():
     """Dark picture only widens a bar, so the thinner of a pair is the true one."""
     # Sundance TV's dark scenes of a 2.06:1 film: dark tops, dark right sides.
@@ -113,9 +124,9 @@ def test_the_thinner_bar_is_both_bars():
     assert _tracker(dark).picture == _SUNDANCE_BOX
 
 
-# MGM+ airs Inglourious Basterds at 2.36:1, between the 2.35 and 2.39 shapes.
-_UNLISTED = (0, 134, 1920, 812)
-_UNLISTED_BOX = CropBox(top=round(134 / 1080, 4), height=round(812 / 1080, 4))
+# 2.29:1, near no standard shape.
+_UNLISTED = (0, 120, 1920, 840)
+_UNLISTED_BOX = CropBox(top=round(120 / 1080, 4), height=round(840 / 1080, 4))
 
 
 def test_an_unlisted_shape_shows_once_it_held_forty_seconds():
@@ -138,7 +149,7 @@ def test_an_unlisted_hold_counts_seconds_ten_apart_but_not_repeats():
     """Ten seconds between keyframes is still the same stretch of stream."""
     sparse = CropTracker(width=1920, height=1080)
     for pts in (0, 10, 20, 30, 40):
-        sparse.feed(Detection(x=0, y=134, w=1920, h=812, pts=pts))
+        sparse.feed(Detection(x=0, y=120, w=1920, h=840, pts=pts))
     assert sparse.picture == _UNLISTED_BOX
     # A detection repeating a timestamp is a jump, which restarts the hold.
     repeated = _tracker([_UNLISTED] * 30)
