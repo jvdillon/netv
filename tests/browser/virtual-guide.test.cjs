@@ -225,6 +225,51 @@ test("virtual guide scrolls far enough to show its last row under the time heade
   assert.equal(guide.scrollableHeight, 10 * 64 + 2 * 32 + 41);
 });
 
+// A guide starting up with `saved` as its stored scroll position.
+function guideRestoring(saved, { totalRows, initialRows }) {
+  const viewport = { scrollTop: 0, clientHeight: 640 };
+  const context = createContext({
+    window: { innerWidth: 1600 },
+    document: {},
+    sessionStorage: { getItem: (key) => (key === "guide_scroll:news" ? saved : null) },
+  });
+  runInContext(
+    readFileSync(join(__dirname, "../../netv/static/js/virtual-guide.js"), "utf8"),
+    context,
+  );
+  const guide = runInContext("Object.create(VirtualGuide.prototype)", context);
+  Object.assign(guide, {
+    cats: "news",
+    totalRows,
+    initialRows: Array.from({ length: initialRows }, (_, index) => ({ index })),
+    rowHeight: 64,
+    sectionStarts: [],
+    isMobile: false,
+    bufferSize: 50,
+    cache: new Map(),
+    setupDOM() {
+      this.viewport = viewport;
+    },
+    bindEvents() {},
+    updateVisibleRange() {},
+  });
+  guide.init();
+  return viewport;
+}
+
+test("virtual guide restores a scroll position within its first rows", () => {
+  const viewport = guideRestoring("128", { totalRows: 200, initialRows: 50 });
+  assert.equal(viewport.scrollTop, 128);
+});
+
+test("every guide link is built one way, its categories escaped", () => {
+  const html = readFileSync(join(__dirname, "../../netv/templates/guide.html"), "utf8");
+  const links = html.match(/\/guide\?offset=[^"`\n]*/g);
+  assert.deepEqual(links, [
+    "/guide?offset={{ at }}{% if cats is not none %}&cats={{ cats | urlencode }}{% endif %}{% endmacro %}",
+  ]);
+});
+
 test("virtual guide disables unavailable past listings on desktop and mobile", () => {
   const html = renderProgram({
     title: "Earlier",

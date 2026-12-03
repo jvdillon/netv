@@ -18,7 +18,7 @@ import time
 
 from treekle import MutablePlainTree
 
-from netv.xtream import credentials_path
+from netv.xtream import XtreamClient, split_id, text_field
 
 
 log = logging.getLogger(__name__)
@@ -123,6 +123,7 @@ def duration_minutes(start: datetime, stop: datetime, *, max_minutes: int = 12 *
 
 
 def timeshift_url(
+    source: XtreamClient,
     stream: Mapping[str, MutablePlainTree],
     start: datetime,
     minutes: int,
@@ -132,7 +133,8 @@ def timeshift_url(
     """Build a timeshift URL for the requested archive interval.
 
     Args:
-        stream: Upstream source credentials and stream identity.
+        source: The stream's source as configured now, whose account the URL names.
+        stream: Cached stream metadata.
         start: Archive start instant.
         minutes: Requested duration in minutes.
         tz: Upstream server time zone.
@@ -141,8 +143,6 @@ def timeshift_url(
     Returns:
         url: Credential-encoded upstream timeshift URL.
     """
-    base = str(stream["source_url"]).rstrip("/")
-    credentials = credentials_path(str(stream["source_username"]), str(stream["source_password"]))
-    stream_id = str(stream["stream_id"]).rpartition("_")[2]
     local_start = start.astimezone(tz).strftime("%Y-%m-%d:%H-%M")
-    return f"{base}/timeshift/{credentials}/{minutes}/{local_start}/{stream_id}.{ext}"
+    upstream = split_id(text_field(stream, "stream_id"))[1]
+    return source.build_timeshift_url(upstream, minutes, local_start, ext)

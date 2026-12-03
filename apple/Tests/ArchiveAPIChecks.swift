@@ -14,7 +14,7 @@ private final class ArchiveTransport: URLProtocol {
         if url.path.hasPrefix("/play/live/"), url.query?.contains("handoff=") == true {
             body = """
                 rawUrl: "/handoff/rec1/stream.m3u8",
-                transcodeMode: "never", sourceId: "test", deinterlaceFallback: false,
+                transcodeMode: "never", deinterlaceFallback: false,
                 catchupStart: 1700000000.0, catchupSeek: 615.0, liveDvrMins: 30
                 """
         } else if url.path == "/api/handoff", request.httpMethod == "GET" {
@@ -26,7 +26,7 @@ private final class ArchiveTransport: URLProtocol {
             body = """
                 rawUrl: "https://upstream.test/timeshift/user/pass/60/2026-09-28:10-00/1.ts",
                 rawUrlToken: "token-1",
-                transcodeMode: "always", sourceId: "test", deinterlaceFallback: false,
+                transcodeMode: "always", deinterlaceFallback: false,
                 catchupStart: 1700000580.0, catchupSeek: 45.0, liveDvrMins: 999
                 """
         } else if url.path == "/api/user-prefs" {

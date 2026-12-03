@@ -96,7 +96,6 @@ def transcode_dir(tmp_path: Path) -> Path:
             **cache.load_server_settings(),
             "transcode_dir": str(directory),
             "max_resolution": "1080p",
-            "probe_live": False,
             "probe_movies": False,
         },
     )
@@ -140,7 +139,7 @@ async def test_fallback_command_and_cleanup(
     launcher: ProcessLauncher,
     upstreams: FakeUpstreams,
     configured_resolution: cache.MaxResolution,
-    expected_resolution: str,
+    expected_resolution: cache.MaxResolution,
 ):
     # A 240p source on an installed and selected AI Upscale: only the saver keeps it off.
     small = '{"streams": [{"codec_type": "video", "codec_name": "mpeg2video", "height": 240}]}'

@@ -1,7 +1,7 @@
 """Live fast start: one worker per session, fed by the relay over stdin."""
 
 from datetime import datetime, timezone
-from urllib import parse
+from typing import Final
 
 import math
 import pathlib
@@ -9,17 +9,21 @@ import re
 import time
 
 from netv import proxy
-from netv.cache import HwAccel
+from netv.cache import HwAccel, MaxResolution, Quality
 from netv.ffmpeg.commands import (
     PASSTHROUGH_AUDIO_CODECS,
+    audio_map,
     build_hls_ffmpeg_cmd,
     get_live_hls_list_size,
     http_reconnect_args,
-    limit_live_video_bitrate,
     live_video_bitrates,
 )
 from netv.ffmpeg.letterbox import CropBox
 from netv.ffmpeg.probe import MediaInfo
+
+
+# Every live worker's segment length, in seconds.
+LIVE_SEGMENT_SEC: Final = 1
 
 
 def live_buffer_durations(
@@ -75,22 +79,32 @@ def add_live_start_offset(content: str, seconds: float) -> str:
     )
 
 
-def is_hls_url(url: str) -> bool:
-    path = parse.urlparse(url).path.lower()
-    return path.endswith((".m3u8", ".m3u"))
-
-
-def source_command(url: str, user_agent: str | None, source_id: str) -> list[str]:
-    """Remux an HLS source into the single MPEG-TS byte stream the relay reads.
+def source_command(
+    url: str,
+    user_agent: str | None,
+    source_id: str,
+    *,
+    archive_burst_sec: float | None = None,
+) -> list[str]:
+    """Remux a source into the single MPEG-TS byte stream the relay reads.
 
     Args:
-        url: HLS media playlist URL.
+        url: HLS media playlist URL, or an archive's URL.
         user_agent: User-Agent for upstream requests, or None for ffmpeg's.
         source_id: The configured source that listed it; "" for none.
+        archive_burst_sec: For an archive, the seconds sent at once before the rest
+            follows at real time, as a broadcast does; None for HLS.
 
     Returns:
         cmd: FFmpeg arguments writing MPEG-TS to stdout.
     """
+    if archive_burst_sec is None:
+        # Providers often serve segments without media extensions.
+        demuxer = ["-f", "hls", "-extension_picky", "0"]
+    else:
+        # An archive arrives many times faster than it plays: unpaced, the live window
+        # would slide past its viewer.
+        demuxer = ["-readrate", "1", "-readrate_initial_burst", f"{archive_burst_sec:g}"]
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -103,11 +117,7 @@ def source_command(url: str, user_agent: str | None, source_id: str) -> list[str
         cmd += ["-user_agent", user_agent]
     return [
         *cmd,
-        # Providers often serve segments without media extensions.
-        "-f",
-        "hls",
-        "-extension_picky",
-        "0",
+        *demuxer,
         "-probesize",
         "5000000",
         "-analyzeduration",
@@ -129,7 +139,7 @@ def source_command(url: str, user_agent: str | None, source_id: str) -> list[str
 def encoder_command(
     directory: str,
     hw: HwAccel,
-    resolution: str,
+    resolution: MaxResolution,
     deinterlace_fallback: bool,
     *,
     allow_upscale: bool,
@@ -140,13 +150,12 @@ def encoder_command(
     grid_offset: float = 0.0,
     crop: CropBox | None = None,
 ) -> list[str]:
-    # No quality setting: live output is bitrate-bound (limit_live_video_bitrate), which
-    # replaces every constant-quality option.
     cmd = build_hls_ffmpeg_cmd(
         "pipe:0",
         hw,
         directory,
         max_resolution=resolution,
+        rate=live_video_bitrates(resolution),
         deinterlace_fallback=deinterlace_fallback,
         allow_upscale=allow_upscale,
         source=source,
@@ -157,19 +166,14 @@ def encoder_command(
     )
     # The rendition's playlist, at the path the command names it.
     playlist = cmd[-1]
-    cmd[cmd.index("-i") : cmd.index("-i")] = ["-f", "mpegts"]
-    cmd[cmd.index("-probesize") + 1] = "5000000"
-    # The relay starts workers at a keyframe (keyframe_replay). Audio first seen
-    # after the window still decodes, unlike remux_command's copy, so a longer one
-    # only holds the first segment back (0.8 s measured 0.4 s slower than 0.3 s).
-    cmd[cmd.index("-analyzeduration") + 1] = "300000"
+    _read_relay(cmd)
     # Preserve the source timeline that program dates are derived from.
     cmd[1:1] = ["-copyts"]
     # Every B-frame or lookahead frame holds output back from a starting viewer.
     for option in ("-bf", "-rc-lookahead", "-look_ahead", "-look_ahead_depth"):
         if option in cmd:
             del cmd[cmd.index(option) : cmd.index(option) + 2]
-    del cmd[cmd.index("-f", cmd.index("-max_delay")) :]
+    del cmd[cmd.index("-max_delay") :]
     cmd += [
         "-bf",
         "0",
@@ -186,15 +190,14 @@ def encoder_command(
     if cmd[cmd.index("-c:v") + 1] in ("h264_nvenc", "libx264"):
         cmd += ["-forced-idr", "1"]
     cmd += _hls_output(playlist, restarting=restarting)
-    limit_live_video_bitrate(cmd, resolution)
     return cmd
 
 
 def recorder_command(
     directory: str,
     hw: HwAccel,
-    resolution: str,
-    quality: str,
+    resolution: MaxResolution,
+    quality: Quality,
     seconds: float,
     source: MediaInfo | None,
 ) -> list[str]:
@@ -211,22 +214,24 @@ def recorder_command(
     Returns:
         cmd: FFmpeg arguments reading the relay from stdin.
     """
+    # The sample decides stream copy, as a remuxed live session's does, and stands for
+    # the relay in every other decision, as a live worker's does.
     cmd = build_hls_ffmpeg_cmd(
         "pipe:0",
         hw,
         directory,
-        True,
-        [],
-        source,
-        resolution,
-        quality,
-        None,
-        True,
+        is_vod=True,
+        media_info=source,
+        source=source,
+        deinterlace_fallback=True,
+        max_resolution=resolution,
+        rate=quality,
         allow_upscale=False,
         input_args=(),
     )
+    _read_relay(cmd)
     # Stop reading when the program ends; ffmpeg then closes the playlist.
-    cmd[cmd.index("-i") : cmd.index("-i")] = ["-f", "mpegts", "-t", str(int(seconds))]
+    cmd[cmd.index("-i") : cmd.index("-i")] = ["-t", str(int(seconds))]
     return cmd
 
 
@@ -242,6 +247,8 @@ def detector_command() -> list[str]:
     """
     return [
         "ffmpeg",
+        # Detections keep the stream's timestamps, so each change is timed as played.
+        "-copyts",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -261,7 +268,10 @@ def detector_command() -> list[str]:
         # the middle of each edge still finds the bars. Bars are true black (16): a
         # limit of 18 leaves dark picture as picture. direct=1: ffmpeg otherwise holds
         # ~32 KB, minutes of detections. pipe:1, not /dev/stdout, which cannot be
-        # opened when stdout is a socket, as uvloop's are.
+        # opened when stdout is a socket, as uvloop's are. SD broadcasts carry
+        # closed-caption data (line 21) as bright dashes on the top two lines; the top
+        # hundredth is blacked out too, thinner than the tracker's jitter_pixels.
+        "drawbox=x=0:y=0:w=iw:h=ih/100:c=black:t=fill,"
         "drawbox=x=0:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
         "drawbox=x=iw*4/5:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
         "drawbox=x=0:y=ih*4/5:w=iw/5:h=ih/5:c=black:t=fill,"
@@ -274,7 +284,13 @@ def detector_command() -> list[str]:
     ]
 
 
-def remux_command(directory: str, *, restarting: bool = False, output: str = "low") -> list[str]:
+def remux_command(
+    directory: str,
+    source: MediaInfo | None,
+    *,
+    restarting: bool = False,
+    output: str = "low",
+) -> list[str]:
     """Stream-copy the relay into the DVR-length rendition.
 
     Takes the encoder's place when the source already plays everywhere: same
@@ -282,6 +298,7 @@ def remux_command(directory: str, *, restarting: bool = False, output: str = "lo
 
     Args:
         directory: Session directory.
+        source: Facts probed from the relay's sample, which chose its audio track.
         restarting: Resume an existing rendition after a worker restart.
         output: Name of the playlist it writes, without ".m3u8".
 
@@ -305,13 +322,9 @@ def remux_command(directory: str, *, restarting: bool = False, output: str = "lo
         "-map",
         "0:v:0",
         "-map",
-        "0:a:0",
+        audio_map(source),
         "-c",
         "copy",
-        # The MPEG-TS muxer otherwise delays every timestamp by 2 x max_delay (1.4 s);
-        # program dates assume segments keep the source's timestamps.
-        "-max_delay",
-        "0",
         *_hls_output(f"{directory}/{output}.m3u8", restarting=restarting),
     ]
 
@@ -365,7 +378,7 @@ def blocking_master(content: str) -> str:
     return content.replace("\nlow.m3u8\n", "\nlow.m3u8?blocking=1\n")
 
 
-def master_playlist(resolution: str, *, audio_bitrate: int = 0) -> str:
+def master_playlist(resolution: MaxResolution, *, audio_bitrate: int = 0) -> str:
     """Build the master playlist for the session's single local rendition.
 
     Args:
@@ -375,13 +388,13 @@ def master_playlist(resolution: str, *, audio_bitrate: int = 0) -> str:
     Returns:
         playlist: Master playlist advertising low.m3u8.
     """
-    _, maximum = live_video_bitrates(resolution)
+    maximum = live_video_bitrates(resolution).peak
     # Include room for AAC and MPEG-TS overhead in the advertised bandwidth.
     bandwidth = int(maximum * 1.1) + audio_bitrate
     return f"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}\nlow.m3u8\n"
 
 
-def closed_caption_master_playlist(resolution: str, *, audio_bitrate: int = 0) -> str:
+def closed_caption_master_playlist(resolution: MaxResolution, *, audio_bitrate: int = 0) -> str:
     """Build a single-rendition master declaring embedded CEA-608/708 captions.
 
     Args:
@@ -391,7 +404,7 @@ def closed_caption_master_playlist(resolution: str, *, audio_bitrate: int = 0) -
     Returns:
         playlist: Master playlist with an in-stream caption declaration.
     """
-    _, maximum = live_video_bitrates(resolution)
+    maximum = live_video_bitrates(resolution).peak
     bandwidth = int(maximum * 1.1) + audio_bitrate
     return "\n".join(
         [
@@ -523,6 +536,15 @@ def first_video_pts(data: bytes) -> float | None:
     return None
 
 
+# MPEG-TS timestamps count 90 kHz ticks in 33 bits, rolling over every 26.5 hours.
+_PTS_ROLLOVER: Final = (1 << 33) / 90_000
+
+
+def stream_date(pts: float, origin_pts: float, origin_time: float) -> float:
+    """The wall-clock date a stream plays ``pts`` at, given it played origin_pts at origin_time."""
+    return origin_time + (pts - origin_pts) % _PTS_ROLLOVER
+
+
 def dated_playlist(
     directory: str,
     content: str,
@@ -555,7 +577,7 @@ def dated_playlist(
         if line and not line.startswith("#") and pathlib.Path(line).name == line:
             date = dates.get(line)
             if date is None and (pts := segment_pts(pathlib.Path(directory) / line)) is not None:
-                date = origin_time + (pts - origin_pts) % ((1 << 33) / 90_000)
+                date = stream_date(pts, origin_pts, origin_time)
             if date is not None:
                 listed[line] = date
                 stamp = datetime.fromtimestamp(date, timezone.utc)
@@ -588,20 +610,17 @@ def ready_bitrate(
     try:
         if time.time() - path.stat().st_mtime > max_age:
             return 0
-        entries = re.findall(
-            r"#EXTINF:([\d.]+),[^\n]*\n(?:#[^\n]*\n)*([^#\n]+)",
-            path.read_text(),
-        )
+        entries = segment_durations(path.read_text())
         if len(entries) < minimum_segments:
             return 0
         rates = []
-        for duration, filename in entries[-3:]:
-            if pathlib.Path(filename).name != filename or float(duration) <= 0:
+        for filename, duration in entries[-3:]:
+            if pathlib.Path(filename).name != filename or duration <= 0:
                 return 0
             size = (path.parent / filename).stat().st_size
             if size < 1000:
                 return 0
-            rates.append(size * 8 / float(duration))
+            rates.append(size * 8 / duration)
         return max(rates)
     except (OSError, ValueError):
         return 0
@@ -617,13 +636,20 @@ def playlist_end_pts(directory: str, content: str) -> float | None:
     Returns:
         end: Last segment's first video timestamp plus its duration, or None.
     """
-    _, _, segments = _segments(content)
+    segments = segment_durations(content)
     if not segments:
         return None
-    tags, uri = segments[-1]
+    uri, duration = segments[-1]
     start = segment_pts(pathlib.Path(directory) / uri)
-    duration = next((float(t[8:].split(",")[0]) for t in tags if t.startswith("#EXTINF:")), 0.0)
     return None if start is None else start + duration
+
+
+def segment_durations(content: str) -> list[tuple[str, float]]:
+    """Each segment a media playlist lists, with its ``#EXTINF`` seconds (0 without)."""
+    return [
+        (uri, next((float(t[8:].split(",")[0]) for t in tags if t.startswith("#EXTINF:")), 0.0))
+        for tags, uri in _segments(content)[2]
+    ]
 
 
 def playlist_start_pts(directory: str, content: str) -> float | None:
@@ -708,23 +734,30 @@ def splice_playlists(low: str, up: str, up_from: int | None, *, list_size: int) 
     return "\n".join(lines) + "\n"
 
 
+def live_segment(output: str, number: str) -> str:
+    """The file name of segment ``number`` (a pattern too) of the worker writing ``output``."""
+    return f"{output}_{number}.ts"
+
+
 def _hls_output(playlist: str, *, restarting: bool) -> list[str]:
     """HLS muxer options shared by every worker: short segments over the DVR window."""
-    duration = 1.0
     flags = "delete_segments+temp_file" + ("+append_list+discont_start" if restarting else "")
-    segments = playlist.removesuffix(".m3u8")
     return [
+        # The MPEG-TS muxer otherwise delays every timestamp by 2 x max_delay; program
+        # dates and the bar detector's times assume segments keep the source's.
+        "-max_delay",
+        "0",
         "-f",
         "hls",
         "-hls_time",
-        "1",
+        str(LIVE_SEGMENT_SEC),
         # Playback starts after two segments; short first ones cut the wait.
         "-hls_init_time",
         "0.25",
         "-hls_list_size",
-        str(get_live_hls_list_size(duration)),
+        str(get_live_hls_list_size(LIVE_SEGMENT_SEC)),
         "-hls_segment_filename",
-        f"{segments}_%06d.ts",
+        live_segment(playlist.removesuffix(".m3u8"), "%06d"),
         "-hls_flags",
         flags,
         playlist,
@@ -764,3 +797,14 @@ def _segments(
             segments.append((tags, line))
             tags = []
     return header, sequence, segments
+
+
+def _read_relay(cmd: list[str]) -> None:
+    """Make ``cmd`` read the relay's MPEG-TS from stdin, probing it as live workers do."""
+    cmd[cmd.index("-i") : cmd.index("-i")] = ["-f", "mpegts"]
+    if "-probesize" in cmd:
+        cmd[cmd.index("-probesize") + 1] = "5000000"
+        # The relay starts workers at a keyframe (keyframe_replay). Audio first seen
+        # after the window still decodes, unlike remux_command's copy, so a longer one
+        # only holds the first segment back (0.8 s measured 0.4 s slower than 0.3 s).
+        cmd[cmd.index("-analyzeduration") + 1] = "300000"

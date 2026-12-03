@@ -7,6 +7,7 @@ from http.client import HTTPMessage
 from typing import TypedDict, cast
 from urllib import error, request
 
+import fcntl
 import io
 import ipaddress
 import json
@@ -166,6 +167,41 @@ class TestJsonObjects:
         path.write_text("[not an object]")
         util.write_json_object(path, {"n": 3}, _Doc)
         assert json.loads(path.read_text()) == {"n": 3}
+
+    def test_an_update_holds_off_every_other_writer(self, tmp_path: pathlib.Path):
+        path = tmp_path / "settings.json"
+
+        def bump(stored: dict[str, MutablePlainTree]) -> int:
+            # Another process's (or thread's) writer opens the lock file afresh.
+            with (
+                (tmp_path / ".settings.json.lock").open("a") as other,
+                pytest.raises(BlockingIOError),
+            ):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stored["n"] = 1
+            return 7
+
+        assert util.update_json_object(path, bump) == 7
+        assert json.loads(path.read_text()) == {"n": 1}
+        # Released after: the next writer gets in.
+        with (tmp_path / ".settings.json.lock").open("a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_an_update_that_changes_nothing_writes_nothing(self, tmp_path: pathlib.Path):
+        path = tmp_path / "settings.json"
+        assert util.update_json_object(path, lambda stored: stored.get("n")) is None
+        assert not path.exists()
+        path.write_text('{"a": 1, "b": 2}')
+
+        def reorder(stored: dict[str, MutablePlainTree]) -> None:
+            stored["a"] = stored.pop("a")
+
+        # A new key order alone is a change.
+        util.update_json_object(path, reorder)
+        assert list(json.loads(path.read_text())) == ["b", "a"]
+        path.write_text("[not an object]")
+        with pytest.raises(ValueError):
+            util.update_json_object(path, lambda stored: None)
 
 
 class _Item(TypedDict):

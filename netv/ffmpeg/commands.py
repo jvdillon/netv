@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 import logging
+import os
 import pathlib
 import subprocess
 import tempfile
 
 from netv import cache
-from netv.cache import HwAccel, ServerSettings
+from netv.cache import HwAccel, MaxResolution, Quality, ServerSettings
 from netv.ffmpeg import probe
 from netv.ffmpeg.letterbox import CropBox
 from netv.ffmpeg.probe import MediaInfo, SubtitleStream
@@ -19,8 +21,32 @@ from netv.ffmpeg.probe import MediaInfo, SubtitleStream
 
 log = logging.getLogger(__name__)
 
+# The AI Upscale model netv ships engines for.
+SR_MODEL: Final = "2x-nomosuni-compact"
+
+
+def sr_engine_dir() -> pathlib.Path:
+    """The TensorRT engine directory, honoring ``SR_ENGINE_DIR``."""
+    # The FFmpeg/TensorRT build writes engines to this vendor location, not Netv state.
+    return pathlib.Path(os.environ.get("SR_ENGINE_DIR", "~/ffmpeg_build/models")).expanduser()
+
+
+def installed_sr_models() -> list[str]:
+    """The AI Upscale model when at least one of its TensorRT engines is installed."""
+    engine_dir = sr_engine_dir()
+    if not engine_dir.exists():
+        return []
+    return [SR_MODEL] if next(engine_dir.glob(f"{SR_MODEL}_*p_fp16.engine"), None) else []
+
+
 # Segment names are a persistence-format contract shared by command and session readers.
 SEG_PREFIX: Final = "seg"
+
+
+def vod_segment(number: str) -> str:
+    """The file name of VOD segment ``number``, which may be a pattern such as ``*``."""
+    return f"{SEG_PREFIX}{number}.ts"
+
 
 # Dolby audio that Apple players decode natively; other clients need AAC.
 PASSTHROUGH_AUDIO_CODECS = frozenset({"ac3", "eac3"})
@@ -109,61 +135,26 @@ def http_reconnect_args(url: str, *, max_delay: int = 30) -> list[str]:
     ]
 
 
-def live_video_bitrates(resolution: str) -> tuple[int, int]:
-    """Return target and maximum video bitrate shared by live renditions.
+@dataclass(frozen=True, kw_only=True, slots=True)
+class BitrateCap:
+    """Bounded rate control, as live renditions use, in bits per second."""
 
-    Args:
-        resolution: Rendition resolution preset; unknown presets use 720p rates.
-
-    Returns:
-        target: Average video bitrate in bits per second.
-        maximum: Peak video bitrate and buffer size in bits per second.
-    """
-    return {
-        "480p": (2_000_000, 3_000_000),
-        "720p": (4_000_000, 6_000_000),
-        "1080p": (6_000_000, 8_000_000),
-        "4k": (16_000_000, 20_000_000),
-    }.get(resolution, (4_000_000, 6_000_000))
+    target: int
+    peak: int  # Also the decoder buffer size.
 
 
-def limit_live_video_bitrate(cmd: list[str], resolution: str) -> None:
-    """Replace quality-only rate control with bounded live bitrates, in place.
+# Each resolution preset: its scale-down height and its live bitrates.
+_RESOLUTIONS: Final[dict[MaxResolution, tuple[int, BitrateCap]]] = {
+    "480p": (480, BitrateCap(target=2_000_000, peak=3_000_000)),
+    "720p": (720, BitrateCap(target=4_000_000, peak=6_000_000)),
+    "1080p": (1080, BitrateCap(target=6_000_000, peak=8_000_000)),
+    "4k": (2160, BitrateCap(target=16_000_000, peak=20_000_000)),
+}
 
-    Args:
-        cmd: FFmpeg command whose final element is the output path.
-        resolution: Rendition resolution preset selecting the bitrate bounds.
-    """
-    target, maximum = live_video_bitrates(resolution)
-    encoder = cmd[cmd.index("-c:v") + 1]
-    for flag in (
-        "-rc",
-        "-rc_mode",
-        "-qp",
-        "-qp_i",
-        "-qp_p",
-        "-global_quality",
-        "-crf",
-        "-b:v",
-        "-maxrate",
-        "-bufsize",
-    ):
-        if flag in cmd:
-            index = cmd.index(flag)
-            del cmd[index : index + 2]
-    rate_mode = {
-        "h264_nvenc": ["-rc", "vbr"],
-        "h264_amf": ["-rc", "vbr_peak"],
-        "h264_vaapi": ["-rc_mode", "VBR"],
-    }.get(encoder, [])
-    cmd[-1:-1] = rate_mode + [
-        "-b:v",
-        str(target),
-        "-maxrate",
-        str(maximum),
-        "-bufsize",
-        str(maximum),
-    ]
+
+def live_video_bitrates(resolution: MaxResolution) -> BitrateCap:
+    """The bitrates every live rendition at ``resolution`` encodes within."""
+    return _RESOLUTIONS[resolution][1]
 
 
 def get_live_hls_list_size(
@@ -192,9 +183,14 @@ def uses_audio_passthrough(media_info: MediaInfo | None, passthrough: bool) -> b
     return bool(passthrough and media_info and media_info.audio_codec in PASSTHROUGH_AUDIO_CODECS)
 
 
+def audio_map(probed: MediaInfo | None) -> str:
+    """The ``-map`` of the audio track a probe chose and judged; the first unprobed."""
+    return "0:a:0" if probed is None or probed.audio_index is None else f"0:{probed.audio_index}"
+
+
 def can_remux_live(
     media_info: MediaInfo | None,
-    max_resolution: str = "1080p",
+    max_resolution: MaxResolution,
     *,
     audio_passthrough: bool = False,
 ) -> bool:
@@ -205,22 +201,16 @@ def can_remux_live(
     )
 
 
-def encoder_crop(
-    media_info: MediaInfo | None,
-    max_resolution: str,
-    *,
-    allow_upscale: bool = True,
-) -> CropBox | None:
+def encoder_crop(media_info: MediaInfo | None) -> CropBox | None:
     """The crop a transcode of ``media_info`` applies to cut its black bars.
 
     Args:
         media_info: Probed source facts with any detected picture area.
-        max_resolution: Maximum output resolution preset.
-        allow_upscale: Whether AI Upscale may apply.
 
     Returns:
-        crop: The detected picture area, or None when there are no bars, no frame
-            size to place them in, or the video is copied rather than re-encoded.
+        crop: The detected picture area, or None when there are no bars or no frame
+            size to place them in. Video that could be copied is re-encoded to cut
+            its bars: a copy keeps them.
     """
     if (
         media_info is None
@@ -228,7 +218,6 @@ def encoder_crop(
         or media_info.crop.is_full
         or not media_info.width
         or not media_info.height
-        or _can_copy_video(media_info, max_resolution, allow_upscale=allow_upscale)
     ):
         return None
     return media_info.crop
@@ -241,19 +230,22 @@ def build_hls_ffmpeg_cmd(
     is_vod: bool = False,
     subtitles: list[SubtitleStream] | None = None,
     media_info: MediaInfo | None = None,
-    max_resolution: str = "1080p",
-    quality: str = "high",
     user_agent: str | None = None,
     deinterlace_fallback: bool | None = None,
     allow_upscale: bool = True,
     source: MediaInfo | None = None,
     audio_passthrough: bool = False,
     *,
+    max_resolution: MaxResolution,
+    rate: Quality | BitrateCap,
     input_args: Sequence[str],
     sr_segment_duration: float = 2.0,
     vod_read_burst_sec: int = 120,
     crop: CropBox | None = None,
     playlist: str = "stream.m3u8",
+    subtitle_part: int | None = None,
+    subtitle_start_number: int = 0,
+    subtitle_offset: float = 0.0,
 ) -> list[str]:
     """Build ffmpeg command for HLS transcoding.
 
@@ -265,7 +257,8 @@ def build_hls_ffmpeg_cmd(
         subtitles: Text subtitle streams to extract.
         media_info: Probed source facts; None adds probe options to the command.
         max_resolution: Maximum output resolution preset.
-        quality: Quality preset for constant-quality encoders.
+        rate: A quality preset for constant-quality encoding, or the bitrates a live
+            rendition stays within.
         user_agent: HTTP User-Agent for the input.
         deinterlace_fallback: Deinterlace when probe data is unavailable.
         allow_upscale: Whether AI Upscale may apply.
@@ -281,6 +274,13 @@ def build_hls_ffmpeg_cmd(
         crop: Picture area to cut from the probed frames (``encoder_crop``, or a live
             channel's detected picture); it is never copied around.
         playlist: Output playlist name.
+        subtitle_part: For an ffmpeg continuing a VOD playlist, the number naming its
+            own subtitle files (``sub{i}-{part}.vtt`` and ``.m3u8``): ffmpeg cannot
+            append to the earlier ones. None writes ``sub{i}.vtt`` and ``.m3u8``.
+        subtitle_start_number: First number of the subtitle segments, after any an
+            earlier ffmpeg of the playlist wrote.
+        subtitle_offset: Seconds the input position lies after the playlist's start,
+            so subtitle cues are timed from that start.
 
     Returns:
         cmd: FFmpeg arguments.
@@ -328,7 +328,14 @@ def build_hls_ffmpeg_cmd(
     # segment switches to 60i shows later, so a raster that can carry fields keeps the
     # deinterlacer, which passes frames marked progressive through untouched.
     deinterlace = (
-        (probed.interlaced or (probed is source and _can_carry_fields(probed)))
+        (
+            probed.interlaced
+            or (
+                probed is source
+                and probed.video_codec in {"mpeg2video", "h264"}
+                and probed.height in {480, 576, 1080}
+            )
+        )
         if probed and probed.height > 0
         else fallback
     )
@@ -345,7 +352,7 @@ def build_hls_ffmpeg_cmd(
         deinterlace=deinterlace,
         use_hw_pipeline=use_hw_pipeline,
         max_resolution=max_resolution,
-        quality=quality,
+        rate=rate,
         is_hdr=probed.is_hdr if probed else False,
         picture=(
             crop_pixels[:2]
@@ -410,6 +417,8 @@ def build_hls_ffmpeg_cmd(
 
     # Keep the growing VTT files for web playback and package the same tracks
     # as HLS subtitle renditions for native players.
+    part = "" if subtitle_part is None else f"-{subtitle_part}"
+    offset = ["-output_ts_offset", str(subtitle_offset)] if subtitle_offset else []
     for i, sub in enumerate(subtitles or []):
         cmd.extend(
             [
@@ -417,19 +426,23 @@ def build_hls_ffmpeg_cmd(
                 f"0:{sub.index}",
                 "-c:s",
                 "webvtt",
+                *offset,
                 "-flush_packets",
                 "1",
-                f"{output_dir}/sub{i}.vtt",
+                f"{output_dir}/sub{i}{part}.vtt",
                 "-map",
                 f"0:{sub.index}",
                 "-c:s",
                 "webvtt",
+                *offset,
                 "-f",
                 "segment",
                 "-segment_time",
                 str(int(segment_duration)),
+                "-segment_start_number",
+                str(subtitle_start_number),
                 "-segment_list",
-                f"{output_dir}/sub{i}.m3u8",
+                f"{output_dir}/sub{i}{part}.m3u8",
                 "-segment_list_type",
                 "m3u8",
                 "-segment_list_size",
@@ -443,8 +456,7 @@ def build_hls_ffmpeg_cmd(
         cmd.append(f"{output_dir}/sub{i}_%06d.vtt")
 
     # Stream mapping + video + audio.
-    audio_index = media_info.audio_index if media_info else None
-    cmd.extend(["-map", "0:v:0", "-map", "0:a:0" if audio_index is None else f"0:{audio_index}"])
+    cmd.extend(["-map", "0:v:0", "-map", audio_map(probed)])
     cmd.extend(video_post)
     cmd.extend(audio_args)
 
@@ -460,7 +472,7 @@ def build_hls_ffmpeg_cmd(
             "-hls_list_size",
             "0" if is_vod else str(get_live_hls_list_size(segment_duration)),
             "-hls_segment_filename",
-            f"{output_dir}/{SEG_PREFIX}%03d.ts",
+            f"{output_dir}/{vod_segment('%03d')}",
         ],
     )
     if is_vod:
@@ -480,8 +492,6 @@ def build_hls_ffmpeg_cmd(
         cmd.extend(["-hls_init_time", "1", "-hls_flags", "delete_segments"])
 
     cmd.append(f"{output_dir}/{playlist}")
-    if sr_applied and not is_vod:
-        limit_live_video_bitrate(cmd, max_resolution)
     return cmd
 
 
@@ -497,7 +507,7 @@ def _parse_hw(hw: str) -> tuple[str, str]:
 def _find_sr_engine(
     source_height: int,
     *,
-    model_name: str = "2x-nomosuni-compact",
+    model_name: str = SR_MODEL,
 ) -> tuple[str, int, int, int] | None:
     """Find the best matching engine file for the given resolution."""
     if _sr_engine_dir is None:
@@ -548,7 +558,7 @@ def _build_sr_filter(
     picture: tuple[int, int],
     target_height: int,
     *,
-    model_name: str = "2x-nomosuni-compact",
+    model_name: str = SR_MODEL,
 ) -> str:
     """Build the AI Upscale filter for ``picture`` (width, height; width 0 if unknown)."""
     if _sr_engine_dir is None:
@@ -568,7 +578,7 @@ def _build_sr_filter(
     engine_path, engine_height, engine_width, scale = engine_info
 
     # Apply SR when source resolution is below target (upscaling scenario)
-    if target_height and source_height >= target_height:
+    if source_height >= target_height:
         log.info(
             "SR: skipping %s - source %dp >= target %dp",
             model_name,
@@ -582,7 +592,7 @@ def _build_sr_filter(
         model_name,
         scale,
         source_height,
-        target_height or (source_height * scale),
+        target_height,
     )
 
     dnn = f"format=rgb24,hwupload,dnn_processing=dnn_backend=tensorrt:model={engine_path}"
@@ -593,7 +603,7 @@ def _build_sr_filter(
         # padded frame, so every size here is explicit.
         content_w, content_h = content
         x, y = (engine_width - content_w) // 4 * 2, (engine_height - content_h) // 4 * 2
-        out_w, out_h = _fitted(content_w * scale, content_h * scale, target_height or None)
+        out_w, out_h = _fitted(content_w * scale, content_h * scale, target_height)
         return (
             f"scale={content_w}:{content_h},pad={engine_width}:{engine_height}:{x}:{y},{dnn},"
             f"crop={content_w * scale}:{content_h * scale}:{x * scale}:{y * scale},"
@@ -609,10 +619,8 @@ def _build_sr_filter(
         f"scale={engine_width}:{engine_height}:force_original_aspect_ratio=decrease,"
         f"pad={engine_width}:{engine_height}:(ow-iw)/2:(oh-ih)/2,{dnn}"
     )
-    if target_height:
-        # After dnn_processing, data is on GPU - use scale_cuda with explicit params.
-        sr_filter += f",scale_cuda=w=-2:h={target_height}"
-    return sr_filter
+    # After dnn_processing, data is on GPU - use scale_cuda with explicit params.
+    return f"{sr_filter},scale_cuda=w=-2:h={target_height}"
 
 
 def _get_gpu_nvdec_codecs() -> set[str]:
@@ -685,8 +693,8 @@ def _build_video_args(
     hw: str,
     deinterlace: bool,
     use_hw_pipeline: bool,
-    max_resolution: str,
-    quality: str,
+    max_resolution: MaxResolution,
+    rate: Quality | BitrateCap,
     is_hdr: bool = False,
     picture: tuple[int, int] = (0, 0),
     allow_upscale: bool = True,
@@ -700,12 +708,10 @@ def _build_video_args(
     # Parse hw into encoder and fallback.
     enc_type, fallback = _parse_hw(hw)
 
-    max_h = _max_resolution_height(max_resolution)
+    max_h = _RESOLUTIONS[max_resolution][0]
 
     # AI Upscale runs on NVENC only; it needs CPU frames, so it turns off the hw pipeline.
-    sr_filter = (
-        _build_sr_filter(picture, max_h or 0) if allow_upscale and enc_type == "nvenc" else ""
-    )
+    sr_filter = _build_sr_filter(picture, max_h) if allow_upscale and enc_type == "nvenc" else ""
     use_hw_pipeline = use_hw_pipeline and not sr_filter
     # Crops are measured on CPU and CUDA frames only; VAAPI and QSV frames decode in
     # software instead, since an ignored crop there would squash the picture.
@@ -730,12 +736,12 @@ def _build_video_args(
     # Scale down only; -2 keeps the width even. A crop fits its picture in the cap's 16:9
     # frame instead, at an explicit size: scale_cuda would size from the uncropped frame.
     if crop is None:
-        w, h = ("", "") if max_h is None else ("-2", f"min(ih\\,{max_h})")
+        w, h = "-2", f"min(ih\\,{max_h})"
     else:
         w, h = (str(side) for side in _fitted(crop[0], crop[1], max_h))
-    # Lower QP/CRF means higher quality.
-    qp = {"high": 20, "low": 35}.get(quality, 28)
     pre: list[str]
+    # Encoder options before its rate control, which every encoder takes in one place.
+    lead: list[str] = []
 
     if enc_type == "nvenc":
         if use_hw_pipeline:
@@ -748,7 +754,7 @@ def _build_video_args(
                 "-extra_hw_frames",
                 "3",
             ]
-            scale = f"scale_cuda={w}:{h}:format=nv12" if h else "scale_cuda=format=nv12"
+            scale = f"scale_cuda={w}:{h}:format=nv12"
             if crop is not None:
                 # A crop on CUDA frames only marks them; the scale_cuda after it cuts.
                 scale = "crop={}:{}:{}:{},".format(*crop) + scale
@@ -774,14 +780,14 @@ def _build_video_args(
                 "-hwaccel_device",
                 vaapi_device,
             ]
-            scale = f"scale_vaapi=w={w}:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
+            scale = f"scale_vaapi=w={w}:h={h}:format=nv12"
             tonemap = "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709," if is_hdr else ""
             deint = "deinterlace_vaapi=auto=1," if deinterlace else ""
             vf = f"{deint}{tonemap}{scale},hwdownload,format=nv12,hwupload_cuda"
         else:
             # Software decode, upload to GPU for scaling/encoding.
             pre = []
-            scale = f"scale_cuda={w}:{h}:format=nv12" if h else "scale_cuda=format=nv12"
+            scale = f"scale_cuda={w}:{h}:format=nv12"
             # HDR tone mapping: prefer libplacebo (Vulkan GPU), fall back to CPU zscale+tonemap
             # Deinterlace before tonemap (CPU yadif) for consistency with hw decode path.
             if sr_filter:
@@ -809,15 +815,10 @@ def _build_video_args(
                 deint = "yadif_cuda=0:-1:1," if deinterlace else ""  # GPU deinterlace after upload.
                 tonemap = "format=nv12,hwupload_cuda,"
                 vf = f"{tonemap}{deint}{scale}"
-        preset = "p5" if sr_filter else ("p4" if deinterlace else "p2")
         encoder = "h264_nvenc"
+        lead = ["-preset", "p5" if sr_filter else ("p4" if deinterlace else "p2")]
         enc_opts = [
-            "-preset",
-            preset,
-            "-rc",
-            "constqp",
-            "-qp",
-            str(qp),
+            *([] if sr_filter else ["-rc-lookahead", "32"]),
             "-bf",
             "0" if sr_filter else "3",
             "-spatial-aq",
@@ -825,8 +826,6 @@ def _build_video_args(
             "-temporal-aq",
             "1",
         ]
-        if not sr_filter:
-            enc_opts[6:6] = ["-rc-lookahead", "32"]
 
     elif enc_type == "amf":
         # AMF has no hardware decode - always uses fallback for decode/filter.
@@ -840,7 +839,7 @@ def _build_video_args(
                 "-hwaccel_device",
                 vaapi_device,
             ]
-            scale = f"scale_vaapi=w={w}:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
+            scale = f"scale_vaapi=w={w}:h={h}:format=nv12"
             tonemap = "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709," if is_hdr else ""
             deint = "deinterlace_vaapi=auto=1," if deinterlace else ""
             vf = f"{deint}{tonemap}{scale},hwdownload,format=nv12"
@@ -852,19 +851,10 @@ def _build_video_args(
             else:
                 tonemap = ""
             deint = "yadif=0:-1:1," if deinterlace else ""
-            scale = f"scale={w}:{h}," if h else ""
+            scale = f"scale={w}:{h},"
             vf = f"{deint}{tonemap}{scale}format=nv12"
         encoder = "h264_amf"
-        enc_opts = [
-            "-rc",
-            "cqp",
-            "-qp_i",
-            str(qp),
-            "-qp_p",
-            str(qp),
-            "-quality",
-            "balanced",
-        ]
+        enc_opts = ["-quality", "balanced"]
 
     elif enc_type == "vaapi":
         if use_hw_pipeline:
@@ -878,7 +868,7 @@ def _build_video_args(
                 "-extra_hw_frames",
                 "3",
             ]
-            scale = f"scale_vaapi=w={w}:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
+            scale = f"scale_vaapi=w={w}:h={h}:format=nv12"
             # HDR tone mapping on VAAPI.
             tonemap = "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709," if is_hdr else ""
             vf = (
@@ -887,7 +877,7 @@ def _build_video_args(
         else:
             # Software decode, upload to GPU for scaling/encoding.
             pre = ["-vaapi_device", vaapi_device]
-            scale = f"scale_vaapi=w={w}:h={h}:format=nv12" if h else "scale_vaapi=format=nv12"
+            scale = f"scale_vaapi=w={w}:h={h}:format=nv12"
             tonemap = "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709," if is_hdr else ""
             deint = "deinterlace_vaapi=auto=1," if deinterlace else ""
             vf = f"format=nv12,hwupload,{deint}{tonemap}{scale}"
@@ -895,14 +885,14 @@ def _build_video_args(
         # Use baseline profile for older GPUs (e.g., AMD GCN 1.0) that don't support High profile.
         if cache.AVAILABLE_ENCODERS.get("vaapi_baseline_only") is True:
             # Baseline doesn't support B-frames.
-            enc_opts = ["-rc_mode", "CQP", "-qp", str(qp), "-profile:v", "constrained_baseline"]
+            enc_opts = ["-profile:v", "constrained_baseline"]
         else:
-            enc_opts = ["-rc_mode", "CQP", "-qp", str(qp), "-bf", "3"]
+            enc_opts = ["-bf", "3"]
 
     elif enc_type == "qsv":
         if use_hw_pipeline:
             pre = ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-            scale = f"scale_qsv=w={w}:h={h}:format=nv12" if h else "scale_qsv=format=nv12"
+            scale = f"scale_qsv=w={w}:h={h}:format=nv12"
             # Combine deinterlace and tonemap into single vpp_qsv call when possible.
             if deinterlace and is_hdr:
                 vf = f"vpp_qsv=deinterlace=2:tonemap=1:format=nv12,{scale}"
@@ -915,7 +905,7 @@ def _build_video_args(
         else:
             # Software decode, upload to GPU for scaling/encoding.
             pre = ["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"]
-            scale = f"scale_qsv=w={w}:h={h}:format=nv12" if h else "scale_qsv=format=nv12"
+            scale = f"scale_qsv=w={w}:h={h}:format=nv12"
             # Combine deinterlace and tonemap into single vpp_qsv call when possible.
             if deinterlace and is_hdr:
                 vf = f"format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2:tonemap=1:format=nv12,{scale}"
@@ -929,8 +919,6 @@ def _build_video_args(
                 vf = f"format=nv12,hwupload=extra_hw_frames=64,{scale}"
         encoder = "h264_qsv"
         enc_opts = [
-            "-global_quality",
-            str(qp),
             "-bf",
             "3",
             "-look_ahead",
@@ -949,21 +937,53 @@ def _build_video_args(
         deint = (
             "yadif=0:-1:1," if deinterlace else ""
         )  # One frame per frame; frames marked progressive pass.
-        if h:
-            vf = f"{deint}{tonemap}scale={w}:{h},format=yuv420p"
-        else:
-            vf = f"{deint}{tonemap}format=yuv420p"
-        crf = {"high": 20, "low": 32}.get(quality, 26)
+        vf = f"{deint}{tonemap}scale={w}:{h},format=yuv420p"
         encoder = "libx264"
-        enc_opts = ["-preset", "veryfast", "-crf", str(crf), "-bf", "3"]
+        lead = ["-preset", "veryfast"]
+        enc_opts = ["-bf", "3"]
 
     else:
         raise ValueError(f"Unrecognized hardware encoder: '{enc_type}'.")
 
+    if isinstance(rate, BitrateCap):
+        control = [
+            *{
+                "h264_nvenc": ["-rc", "vbr"],
+                "h264_amf": ["-rc", "vbr_peak"],
+                "h264_vaapi": ["-rc_mode", "VBR"],
+            }.get(encoder, []),
+            "-b:v",
+            str(rate.target),
+            "-maxrate",
+            str(rate.peak),
+            "-bufsize",
+            str(rate.peak),
+        ]
+    else:
+        # Lower QP/CRF means higher quality.
+        qp = str({"high": 20, "medium": 28, "low": 35}[rate])
+        control = {
+            "h264_nvenc": ["-rc", "constqp", "-qp", qp],
+            "h264_amf": ["-rc", "cqp", "-qp_i", qp, "-qp_p", qp],
+            "h264_vaapi": ["-rc_mode", "CQP", "-qp", qp],
+            "h264_qsv": ["-global_quality", qp],
+            "libx264": ["-crf", str({"high": 20, "medium": 26, "low": 32}[rate])],
+        }[encoder]
+
     # Film with pulldown decodes slower than the stream's rate; left to the muxer,
     # the missing frames are duplicated with their CEA-608 bytes, garbling captions.
     # The fps filter fills them and re-paces the caption data.
-    post = ["-vf", f"fps=source_fps,{cpu_crop}{vf}", "-c:v", encoder, *enc_opts, "-g", "60"]
+    post = [
+        "-vf",
+        f"fps=source_fps,{cpu_crop}{vf}",
+        "-c:v",
+        encoder,
+        *lead,
+        *control,
+        *enc_opts,
+        "-g",
+        "60",
+    ]
     return pre, post
 
 
@@ -1005,23 +1025,14 @@ def _build_audio_args(*, copy_audio: bool, audio: MediaInfo | None) -> list[str]
     return ["-c:a", "aac", "-ac", "2", "-ar", rate, "-b:a", "192k", "-profile:a", "aac_low"]
 
 
-def _can_carry_fields(media_info: MediaInfo) -> bool:
-    """Whether a broadcast codec and raster can switch to interlaced pictures midstream."""
-    return media_info.video_codec in {"mpeg2video", "h264"} and media_info.height in {
-        480,
-        576,
-        1080,
-    }
-
-
 def _can_copy_video(
     media_info: MediaInfo | None,
-    max_resolution: str,
+    max_resolution: MaxResolution,
     *,
     allow_upscale: bool = True,
 ) -> bool:
     """Can video be stream-copied (compatible codec, no processing needed)?"""
-    max_h = _max_resolution_height(max_resolution) or 9999
+    max_h = _RESOLUTIONS[max_resolution][0]
     # SR requires re-encode (can't copy video when SR is active)
     sr_active = bool(
         allow_upscale and _sr_engine_dir is not None and _load_settings().get("sr_model", ""),
@@ -1054,17 +1065,8 @@ def _can_copy_audio(media_info: MediaInfo | None, *, passthrough: bool = False) 
     )
 
 
-def _max_resolution_height(max_resolution: str) -> int | None:
-    """Return the scale-down height for a resolution setting, or None for no limit."""
-    return {"4k": 2160, "1080p": 1080, "720p": 720, "480p": 480}.get(
-        max_resolution,
-    )
-
-
-def _fitted(width: int, height: int, max_height: int | None) -> tuple[int, int]:
+def _fitted(width: int, height: int, max_height: int) -> tuple[int, int]:
     """A picture's size inside the 16:9 frame of ``max_height``, never upscaled."""
-    if max_height is None:
-        return width, height
     factor = min(1.0, _even(max_height * 16 / 9) / width, max_height / height)
     return _even(width * factor), _even(height * factor)
 

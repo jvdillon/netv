@@ -28,7 +28,9 @@
   // State
   let transcodeSessionId = null;
   let currentHls = null;
-  let isTranscoding = false;
+  // The page's choice to play through a transcode: the server setting, then the
+  // Transcode menu item, or auto mode's fallback.
+  let isTranscoding = cfg.transcodeMode === "always";
   let ccEnabled = cfg.captionsEnabled;
   let subtitlePollTimerId = null;
   let transcodedDuration = 0;
@@ -38,11 +40,6 @@
   let currentSubtitles = null;
   let activeTrackStates = null;
   let progressPollTimerId = null;
-  // The picture's part of each frame ({left, top, width, height} fractions), or null.
-  let pictureCrop = null;
-  // The viewer's choice for this page: false shows the whole frame, bars included.
-  let hideBars = true;
-  let cropPollTimerId = null;
   let lastSavedPosition = 0;
   let savePositionTimeout = null;
   let autoMutedByPolicy = false;
@@ -61,6 +58,8 @@
   let castController = null;
   // AirPlay needs Safari's native HLS player; hls.js disables remote playback.
   let nativeHls = false;
+  // Aborts the listeners of the current native load once it is replaced or released.
+  let nativeListeners = null;
   let scrubPercent = null;
   let archiveNavigationInProgress = false;
   // Live streams ride out provider outages, giving up only after this long.
@@ -178,9 +177,27 @@
     liveReconnectTimer = setTimeout(() => {
       liveReconnectTimer = null;
       if (castController?.active) return;
-      if (isTranscoding || cfg.transcodeMode !== "never") startTranscode();
-      else playWithUrl(cfg.directUrl);
+      playStream();
     }, delay);
+  }
+
+  // The one decision of how to play: the page's transcode choice, else directly,
+  // where auto mode falls back to a transcode if direct playback fails (an error,
+  // a load timeout, or no audio).
+  function playStream() {
+    if (isTranscoding) startTranscode();
+    else playDirect();
+  }
+
+  function playDirect() {
+    if (cfg.transcodeMode !== "auto") {
+      playWithUrl(cfg.directUrl);
+      return;
+    }
+    playWithUrl(cfg.directUrl, () => {
+      error.classList.add("hidden");
+      startTranscode();
+    });
   }
 
   function updateTranscodeCheck() {
@@ -300,12 +317,13 @@
     return {
       ...base,
       liveSyncDurationCount: options.isVod ? 0 : 3,
-      // A handoff recording is still growing; begin where it was left off.
-      startPosition: cfg.handoffRecording
-        ? cfg.catchupSeek || 0
-        : options.isVod
-          ? 0
-          : -1,
+      // A recording or archive is still growing; begin at its seek.
+      startPosition:
+        cfg.handoffRecording || cfg.catchup
+          ? cfg.catchupSeek || 0
+          : options.isVod
+            ? 0
+            : -1,
     };
   }
 
@@ -314,19 +332,13 @@
   // ============================================================
 
   function applyCaptionStyles() {
-    const s = cfg.ccStyle || {};
-    const hexToRgba = (hex, opacity) => {
-      if (hex === "transparent") return "transparent";
-      const r = parseInt(hex.slice(1, 3), 16);
-      const g = parseInt(hex.slice(3, 5), 16);
-      const b = parseInt(hex.slice(5, 7), 16);
-      return `rgba(${r},${g},${b},${opacity})`;
-    };
-    const color = hexToRgba(s.cc_color || "#ffffff", 1);
-    const shadow = s.cc_shadow || "0 0 4px black, 0 0 4px black";
-    const bg = hexToRgba(s.cc_bg || "#000000", s.cc_bg_opacity || 0.75);
-    const size = s.cc_size || "1em";
-    const font = s.cc_font || "inherit";
+    const {
+      color,
+      shadow,
+      background: bg,
+      size,
+      font,
+    } = window.NetvCaptionStyle.css(cfg.ccStyle);
     let style = document.getElementById("cc-style");
     if (!style) {
       style = document.createElement("style");
@@ -436,15 +448,17 @@
     return cfg.ccLang || (navigator.language || "en").slice(0, 2).toLowerCase();
   }
 
+  // The index of the track to show: hls.js tracks (lang, name), TextTracks (language,
+  // label), or server subtitles (lang, label).
   function getPreferredSubtitleTrack(tracks) {
     const prefLang = captionLanguage();
     if (tracks.length === 0) return 0;
+    const lang = (t) => (t.lang ?? t.language ?? "").toLowerCase();
+    const name = (t) => (t.name || t.label || "").toLowerCase();
     // Handle CC1-CC4 (CEA-608 channels)
     if (/^cc[1-4]$/i.test(prefLang)) {
-      const ccNum = prefLang.toUpperCase();
-      const idx = tracks.findIndex((t) =>
-        (t.name || t.label || "").toUpperCase().includes(ccNum),
-      );
+      const ccNum = prefLang.toLowerCase();
+      const idx = tracks.findIndex((t) => name(t).includes(ccNum));
       if (idx >= 0) return idx;
       // Fallback: CC1 is usually index 0, CC2 is index 1, etc.
       const num = parseInt(prefLang.slice(2), 10) - 1;
@@ -461,23 +475,26 @@
       ko: "korean",
       zh: "chinese",
     };
-    let idx = tracks.findIndex((t) => t.lang?.toLowerCase().startsWith(prefLang));
+    let idx = tracks.findIndex((t) => lang(t).startsWith(prefLang));
     if (idx >= 0) return idx;
     const prefName = langNames[prefLang];
     if (prefName) {
-      idx = tracks.findIndex(
-        (t) =>
-          (t.name || t.label) && (t.name || t.label).toLowerCase().includes(prefName),
-      );
+      idx = tracks.findIndex((t) => name(t).includes(prefName));
       if (idx >= 0) return idx;
     }
     return 0;
   }
 
-  function applyCaptionsSetting() {
-    const tracks = Array.from(video.textTracks).filter(
+  // The caption tracks the viewer can pick. A disabled track belongs to an ended
+  // transcode (endSubtitleTracks) or was set aside for the transcode's own.
+  function captionTracks() {
+    return Array.from(video.textTracks).filter(
       (t) => (t.kind === "subtitles" || t.kind === "captions") && t.mode !== "disabled",
     );
+  }
+
+  function applyCaptionsSetting() {
+    const tracks = captionTracks();
     if (!ccEnabled) {
       tracks.forEach((t) => {
         t.mode = "hidden";
@@ -485,34 +502,7 @@
       return;
     }
     if (tracks.length === 0) return;
-    const prefLang = captionLanguage();
-    const langNames = {
-      en: "english",
-      es: "spanish",
-      fr: "french",
-      de: "german",
-      it: "italian",
-      pt: "portuguese",
-      ja: "japanese",
-      ko: "korean",
-      zh: "chinese",
-    };
-    let preferredIdx = 0;
-    if (prefLang) {
-      const idx = tracks.findIndex((t) =>
-        t.language?.toLowerCase().startsWith(prefLang),
-      );
-      if (idx >= 0) preferredIdx = idx;
-      else {
-        const prefName = langNames[prefLang];
-        if (prefName) {
-          const nameIdx = tracks.findIndex((t) =>
-            t.label?.toLowerCase().includes(prefName),
-          );
-          if (nameIdx >= 0) preferredIdx = nameIdx;
-        }
-      }
-    }
+    const preferredIdx = getPreferredSubtitleTrack(tracks);
     tracks.forEach((t, i) => {
       const mode = i === preferredIdx ? "showing" : "hidden";
       if (t.mode !== mode) t.mode = mode;
@@ -544,12 +534,23 @@
     }
   });
 
+  function stopSubtitlePolling() {
+    clearInterval(subtitlePollTimerId);
+    clearTimeout(subtitlePollTimerId);
+    subtitlePollTimerId = null;
+  }
+
+  // A page cannot remove the tracks it added, so a transcode's subtitles are disabled
+  // when it ends; left showing, its last cues stayed on screen over what played next.
+  function endSubtitleTracks() {
+    stopSubtitlePolling();
+    for (const ts of activeTrackStates || []) ts.track.mode = "disabled";
+    activeTrackStates = null;
+    currentSubtitles = null;
+  }
+
   function startSubtitlePolling(subtitles, prefIdx) {
-    if (subtitlePollTimerId) {
-      clearInterval(subtitlePollTimerId);
-      clearTimeout(subtitlePollTimerId);
-      subtitlePollTimerId = null;
-    }
+    stopSubtitlePolling();
     if (activeTrackStates && activeTrackStates.length === subtitles.length) {
       for (const ts of activeTrackStates) {
         if (ts.track.mode === "disabled") ts.track.mode = "hidden";
@@ -653,14 +654,7 @@
   // with another viewer plays where it is, and is sought to the position.
   function restorePosition() {
     const saved = resumePosition();
-    if (!saved) return;
-    if (!transcodeSessionId) {
-      video.currentTime = saved;
-      return;
-    }
-    if (saved >= seekOffset && saved <= seekOffset + transcodedDuration)
-      video.currentTime = saved - seekOffset;
-    else handleSeekToPosition(saved);
+    if (saved) seekVod(saved);
   }
 
   function setupPositionTracking() {
@@ -830,10 +824,39 @@
     return openArchiveAt(target);
   }
 
+  // Where the frame on screen sits on the timeline the progress bar shows.
+  function timelinePosition() {
+    if (hasLiveProgram()) return playbackWallClock() - programStart;
+    if (hasCatchupProgram()) return catchupClock() - programStart;
+    return video.currentTime + seekOffset;
+  }
+
+  // The one seek for every control: a position on the progress bar's timeline.
+  function seekTimeline(position) {
+    if (hasLiveProgram()) return seekToWallClock(programStart + position);
+    if (hasCatchupProgram()) return seekCatchup(programStart + position);
+    return seekVod(position);
+  }
+
+  // A movie's transcode holds only seekOffset onward, as far as transcoded; the
+  // server restarts it anywhere else. Played directly, the whole file is local.
+  function seekVod(target) {
+    const position = Math.max(0, Math.min(target, timelineDuration() || target));
+    if (!transcodeSessionId) {
+      video.currentTime = position;
+      return true;
+    }
+    if (position >= seekOffset && position <= seekOffset + transcodedDuration + 10) {
+      video.currentTime = position - seekOffset;
+      return true;
+    }
+    return handleSeekToPosition(position);
+  }
+
   function skip(seconds) {
-    if (hasLiveProgram()) seekToWallClock(playbackWallClock() + seconds);
-    else if (hasCatchupProgram()) seekCatchup(catchupClock() + seconds);
-    else video.currentTime += seconds;
+    // A live stream without a guide program has no timeline; the browser clamps.
+    if (!cfg.isVod && !hasLiveProgram()) video.currentTime += seconds;
+    else seekTimeline(timelinePosition() + seconds);
   }
 
   function applyPendingCatchupSeek() {
@@ -858,8 +881,8 @@
   // Handoff (resume on another device)
   // ============================================================
 
-  // Recordings are played directly, so how much is seekable comes from the
-  // growing playlist rather than transcode progress.
+  // Recordings and archives grow as a broadcast does, so how much is seekable
+  // comes from the growing playlist.
   function recordingDuration() {
     const details =
       currentHls?.levels?.[currentHls.currentLevel]?.details ||
@@ -869,7 +892,7 @@
   }
 
   function setupHandoffRecording() {
-    if (!cfg.handoffRecording) return;
+    if (!cfg.handoffRecording && !cfg.catchup) return;
     const update = () => {
       transcodedDuration = recordingDuration();
       applyPendingCatchupSeek();
@@ -1109,107 +1132,33 @@
   }
 
   // ============================================================
-  // Black Bars
-  // ============================================================
-
-  // Sizes the video so only its picture shows, centered in the player: the bars
-  // overflow the container, and the picture keeps its own shape. maxWidth lifts the
-  // page's base cap of a video at its container's width, which would shrink a
-  // pillarboxed frame back inside the player and shift its picture off center.
-  function applyPictureCrop() {
-    const crop = hideBars ? pictureCrop : null;
-    document.getElementById("menu-bars")?.classList.toggle("hidden", !pictureCrop);
-    const check = document.getElementById("bars-check");
-    if (check) check.textContent = hideBars ? "✓" : "";
-    if (!crop || !video.videoWidth || !video.videoHeight) {
-      for (const name of ["position", "left", "top", "width", "height", "maxWidth"]) {
-        video.style[name] = "";
-      }
-      return;
-    }
-    const box = video.parentElement.getBoundingClientRect();
-    const aspect = (video.videoWidth * crop.width) / (video.videoHeight * crop.height);
-    const shownWidth = Math.min(box.width, box.height * aspect);
-    const shownHeight = shownWidth / aspect;
-    const width = shownWidth / crop.width;
-    const height = shownHeight / crop.height;
-    Object.assign(video.style, {
-      position: "absolute",
-      maxWidth: "none",
-      width: `${width}px`,
-      height: `${height}px`,
-      left: `${(box.width - shownWidth) / 2 - crop.left * width}px`,
-      top: `${(box.height - shownHeight) / 2 - crop.top * height}px`,
-    });
-  }
-
-  function setupPictureCrop() {
-    window.addEventListener("resize", applyPictureCrop);
-    for (const event of ["loadedmetadata", "resize"]) {
-      video.addEventListener(event, applyPictureCrop);
-    }
-  }
-
-  // The server learns where the bars are as the transcode decodes; poll until the
-  // session ends. A null report means it has not seen enough yet.
-  function startCropPolling() {
-    stopCropPolling();
-    const poll = async () => {
-      if (!transcodeSessionId) return;
-      // An answer is for the session and polling that asked; a restart replaces both.
-      const asked = { session: transcodeSessionId, timer: cropPollTimerId };
-      try {
-        const resp = await fetch(`/transcode/crop/${asked.session}`);
-        if (!resp.ok) return;
-        const { crop } = await resp.json();
-        if (transcodeSessionId !== asked.session || cropPollTimerId !== asked.timer)
-          return;
-        if (!crop) return;
-        const full =
-          crop.left === 0 && crop.top === 0 && crop.width === 1 && crop.height === 1;
-        pictureCrop = full ? null : crop;
-        applyPictureCrop();
-      } catch {}
-    };
-    cropPollTimerId = setInterval(poll, 2000);
-    poll();
-  }
-
-  function stopCropPolling() {
-    if (cropPollTimerId) {
-      clearInterval(cropPollTimerId);
-      cropPollTimerId = null;
-    }
-    pictureCrop = null;
-    applyPictureCrop();
-  }
-
-  // ============================================================
   // Transcode Management
   // ============================================================
 
-  async function cleanupTranscode() {
-    if (document.pictureInPictureElement === video && !castController?.active) return;
+  // Stops this page's playback of a session: its engine and every poll. The session
+  // runs on for a cast receiver until the caller stops it too.
+  function stopLocalPlayback() {
     adaptivePlayback?.destroy();
     adaptivePlayback = null;
-    adaptiveSession = null;
-    transcodePlaylist = null;
     stopProgressPolling();
-    stopCropPolling();
-    if (subtitlePollTimerId) {
-      clearInterval(subtitlePollTimerId);
-      subtitlePollTimerId = null;
-    }
+    stopSubtitlePolling();
     if (currentHls) {
       currentHls.destroy();
       currentHls = null;
     }
+  }
+
+  // Ends the session, picture-in-picture or not: every caller replaces or ends
+  // playback, and skipping this left the old engine, polls and session running.
+  async function cleanupTranscode() {
+    stopLocalPlayback();
+    adaptiveSession = null;
+    transcodePlaylist = null;
     transcodedDuration = 0;
     totalDuration = 0;
     seekInProgress = false;
     seekOffset = 0;
-    currentSubtitles = null;
-    activeTrackStates = null;
+    endSubtitleTracks();
     document.getElementById("menu-jump")?.classList.add("hidden");
     document.getElementById("seek-container").classList.add("hidden");
     await transcodeSession.stop();
@@ -1219,18 +1168,7 @@
   function cleanupTranscodeSync() {
     if (document.pictureInPictureElement === video || castController?.browserActive)
       return;
-    adaptivePlayback?.destroy();
-    adaptivePlayback = null;
-    stopProgressPolling();
-    stopCropPolling();
-    if (subtitlePollTimerId) {
-      clearInterval(subtitlePollTimerId);
-      subtitlePollTimerId = null;
-    }
-    if (currentHls) {
-      currentHls.destroy();
-      currentHls = null;
-    }
+    stopLocalPlayback();
     transcodeSession.close();
     transcodeSessionId = null;
   }
@@ -1263,13 +1201,8 @@
     seekInProgress = true;
     showLoading();
     error.classList.add("hidden");
-    video.pause();
-    video.src = "";
-    if (subtitlePollTimerId) {
-      clearInterval(subtitlePollTimerId);
-      clearTimeout(subtitlePollTimerId);
-      subtitlePollTimerId = null;
-    }
+    releaseMedia();
+    stopSubtitlePolling();
     if (currentHls) {
       currentHls.destroy();
       currentHls = null;
@@ -1281,58 +1214,12 @@
       if (!resp.ok) throw new Error(`Seek failed: ${resp.status}`);
       transcodedDuration = 0;
       seekOffset = targetTime;
-      if (nativeHls) {
-        video.disableRemotePlayback = false;
-        video.src = `/transcode/${transcodeSessionId}/stream.m3u8`;
-        video.addEventListener(
-          "loadedmetadata",
-          () => {
-            hideLoading();
-            seekInProgress = false;
-            savePosition();
-            video.play().catch(() => {});
-          },
-          { once: true },
-        );
-        return true;
-      }
-      const hls = new Hls(createHlsConfig({ forSeek: true }));
-      currentHls = hls;
-
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        hideLoading();
-        error.classList.add("hidden");
-        seekInProgress = false;
-        savePosition();
-        if (currentSubtitles && currentSubtitles.length > 0) {
-          startSubtitlePolling(
-            currentSubtitles,
-            getPreferredSubtitleTrack(currentSubtitles),
-          );
-        }
-        video.play().catch(() => {});
-      });
-
-      let recoveryAttempts = 0;
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) {
-          recoveryAttempts++;
-          if (recoveryAttempts <= 3 && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            hls.startLoad();
-          } else if (
-            recoveryAttempts <= 3 &&
-            data.type === Hls.ErrorTypes.MEDIA_ERROR
-          ) {
-            hls.recoverMediaError();
-          } else {
-            console.error("[SEEK] HLS error:", data);
-            recoverVod();
-          }
-        }
-      });
-
-      hls.loadSource(`/transcode/${transcodeSessionId}/stream.m3u8`);
-      hls.attachMedia(video);
+      // The restarted playlist plays like any other; seekInProgress marks its load.
+      playWithUrl(
+        `/transcode/${transcodeSessionId}/stream.m3u8`,
+        null,
+        currentSubtitles,
+      );
       return true;
     } catch (e) {
       console.error("[SEEK] Error:", e);
@@ -1347,30 +1234,26 @@
     try {
       await cleanupTranscode();
       if (castController?.active) return;
-      // Archived programs are finite and seekable, so they play like a movie
-      const contentType = cfg.catchup ? "movie" : cfg.streamType;
       let url =
         "/transcode/start?ref=" +
         encodeURIComponent(cfg.streamRef) +
         "&content_type=" +
-        contentType;
-      if (cfg.seriesId) url += `&series_id=${cfg.seriesId}`;
+        cfg.streamType;
+      if (cfg.seriesId) url += `&series_id=${encodeURIComponent(cfg.seriesId)}`;
       if (cfg.episodeId) url += `&episode_id=${cfg.episodeId}`;
       if (cfg.seriesName) url += `&series_name=${encodeURIComponent(cfg.seriesName)}`;
       if (cfg.deinterlaceFallback !== undefined)
         url += `&deinterlace_fallback=${cfg.deinterlaceFallback ? "1" : "0"}`;
-      if (cfg.sourceId) url += `&source_id=${encodeURIComponent(cfg.sourceId)}`;
       // This player holds live playback for its own lead (playWhenBuffered).
-      if (!cfg.isVod) url += "&min_segments=1";
+      if (cfg.streamType === "live") url += "&min_segments=1";
       const position = resumePosition();
       if (position) url += `&position=${position}`;
       const data = await transcodeSession.start(url);
       if (!data) return;
       transcodeSessionId = data.session_id;
-      startCropPolling();
       transcodePlaylist = data.playlist;
       const playlistPath = new URL(data.playlist, window.location.href).pathname;
-      adaptiveSession = !cfg.isVod && playlistPath.endsWith("/low.m3u8") ? data : null;
+      adaptiveSession = playlistPath.endsWith("/low.m3u8") ? data : null;
       isTranscoding = true;
       updateTranscodeCheck();
       totalDuration = data.duration || 0;
@@ -1407,8 +1290,40 @@
   // Playback
   // ============================================================
 
+  // Stops the video and empties it. `video.src = ""` would instead load the page's own
+  // URL, whose error reached the last native load's error listener as an outage.
+  function releaseMedia() {
+    nativeListeners?.abort();
+    nativeListeners = null;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+  }
+
+  // A load after a server seek plays its playlist from the start; any other resumes
+  // the saved position.
+  function settleLoadedPosition() {
+    if (!seekInProgress) {
+      restorePosition();
+      return;
+    }
+    seekInProgress = false;
+    savePosition();
+  }
+
+  // A load that failed for good, by either engine: auto mode falls back to
+  // transcoding, live reconnects, a movie transcode restarts where it was.
+  function playbackFailed(loaded, onError) {
+    if (onError && (!loaded || isLiveStream())) onError();
+    else if (isLiveStream()) reconnectLive();
+    else if ((loaded || seekInProgress) && isTranscoding && cfg.isVod) recoverVod();
+    else showError();
+  }
+
   function playWithUrl(url, onError, subtitles) {
     showLoading();
+    nativeListeners?.abort();
+    nativeListeners = null;
     adaptivePlayback?.destroy();
     adaptivePlayback = null;
     const useHls =
@@ -1422,30 +1337,29 @@
         ? adaptiveSession.caption_playlist || adaptiveSession.playlist
         : url;
       if (adaptiveSession) startAdaptivePlayback(null);
+      nativeListeners = new AbortController();
+      const { signal } = nativeListeners;
+      let loaded = false;
       video.addEventListener(
         "loadedmetadata",
         () => {
+          loaded = true;
           endLiveOutage();
           hideLoading();
           error.classList.add("hidden");
           if (video.textTracks.length === 0 && !adaptiveSession?.caption_playlist)
             disableCcButton();
           applyCaptionsSetting();
-          restorePosition();
+          settleLoadedPosition();
           if (transcodeSessionId && !adaptiveSession) startProgressPolling();
           startPlayback();
         },
-        { once: true },
+        { once: true, signal },
       );
-      video.addEventListener(
-        "error",
-        () => {
-          if (onError) onError();
-          else if (isLiveStream()) reconnectLive();
-          else showError();
-        },
-        { once: true },
-      );
+      video.addEventListener("error", () => playbackFailed(loaded, onError), {
+        once: true,
+        signal,
+      });
       return;
     }
 
@@ -1453,7 +1367,7 @@
       adaptiveSession?.playback_buffer_seconds,
     );
     const hls = new Hls({
-      ...createHlsConfig({ isVod: cfg.isVod }),
+      ...createHlsConfig({ isVod: cfg.isVod, forSeek: seekInProgress }),
       ...(adaptiveSession
         ? {
             liveSyncDuration: adaptiveBufferSeconds,
@@ -1537,7 +1451,7 @@
         hls.subtitleTrack = getPreferredSubtitleTrack(hls.subtitleTracks);
       }
       if (transcodeSessionId && !adaptiveSession) startProgressPolling();
-      restorePosition();
+      settleLoadedPosition();
       if (adaptiveSession) playWhenBuffered(hls);
       else startPlayback();
       setTimeout(() => {
@@ -1588,8 +1502,7 @@
         if (loadTimeout) clearTimeout(loadTimeout);
         hls.destroy();
         if (currentHls === hls) currentHls = null;
-        if (onError) onError();
-        else reconnectLive();
+        playbackFailed(hasLoaded, onError);
         return;
       }
       recoveryAttempts++;
@@ -1605,9 +1518,7 @@
       } else {
         hls.destroy();
         currentHls = null;
-        if (!hasLoaded && onError) onError();
-        else if (hasLoaded && isTranscoding && cfg.isVod) recoverVod();
-        else showError();
+        playbackFailed(hasLoaded, onError);
       }
     });
     hls.loadSource(source);
@@ -1681,11 +1592,13 @@
       if (castController?.active || document.getElementById("cast-dialog")?.open)
         return;
       // In the settings menu, arrows walk its items rather than seek or set volume.
+      // app.js already clicks the focused item on Enter; clicking here too picked it twice.
       if (e.target.closest("#settings-menu")) {
         const items = settingsItems();
         const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
         if (step) items[items.indexOf(e.target) + step]?.focus();
-        else if (e.key === "Enter" || e.key === " ") e.target.click();
+        else if (e.key === " ") e.target.click();
+        else if (e.key === "Enter") return;
         else if (e.key === "Escape") closeSettings();
         else return;
         e.preventDefault();
@@ -1966,22 +1879,14 @@
       ccEnabled = !ccEnabled;
       if (activeTrackStates && activeTrackStates.length > 0) {
         const prefIdx = getPreferredSubtitleTrack(
-          activeTrackStates.map((ts) => ({
-            lang: ts.track.language,
-            label: ts.track.label,
-          })),
+          activeTrackStates.map((ts) => ts.track),
         );
         activeTrackStates.forEach((ts, i) => {
           ts.track.mode = ccEnabled && i === prefIdx ? "showing" : "hidden";
         });
       } else {
-        const tracks = Array.from(video.textTracks).filter(
-          (t) =>
-            (t.kind === "subtitles" || t.kind === "captions") && t.mode !== "disabled",
-        );
-        const prefIdx = getPreferredSubtitleTrack(
-          tracks.map((t) => ({ lang: t.language, label: t.label })),
-        );
+        const tracks = captionTracks();
+        const prefIdx = getPreferredSubtitleTrack(tracks);
         tracks.forEach((t, i) => {
           t.mode = ccEnabled && i === prefIdx ? "showing" : "hidden";
         });
@@ -1995,7 +1900,13 @@
         }
       }
       updateCcButton();
-      saveSettings({ ccEnabled });
+      // The account holds this, as the Settings page's toggle saves it: a copy in
+      // this browser outranked that toggle for good after one press here.
+      const form = new FormData();
+      if (ccEnabled) form.append("enabled", "on");
+      fetch("/settings/captions", { method: "POST", body: form }).catch((e) =>
+        console.warn("[CC] Could not save captions setting:", e),
+      );
     });
 
     // PiP button
@@ -2056,15 +1967,13 @@
           });
         });
       } else {
-        Array.from(video.textTracks)
-          .filter((t) => t.kind === "subtitles" || t.kind === "captions")
-          .forEach((t, i) => {
-            tracks.push({
-              idx: i,
-              label: t.label || `Track ${i + 1}`,
-              lang: t.language,
-            });
+        captionTracks().forEach((t, i) => {
+          tracks.push({
+            idx: i,
+            label: t.label || `Track ${i + 1}`,
+            lang: t.language,
           });
+        });
       }
       return tracks;
     }
@@ -2080,17 +1989,11 @@
         currentHls.subtitleTrack = idx;
         currentHls.subtitleDisplay = true;
         // iOS: also set TextTrack.mode directly (HLS.js property change doesn't always trigger render)
-        const tracks = Array.from(video.textTracks).filter(
-          (t) => t.kind === "subtitles" || t.kind === "captions",
-        );
-        tracks.forEach((t, i) => {
+        captionTracks().forEach((t, i) => {
           t.mode = i === idx ? "showing" : "hidden";
         });
       } else {
-        const tracks = Array.from(video.textTracks).filter(
-          (t) => t.kind === "subtitles" || t.kind === "captions",
-        );
-        tracks.forEach((t, i) => {
+        captionTracks().forEach((t, i) => {
           t.mode = i === idx ? "showing" : "hidden";
         });
       }
@@ -2117,15 +2020,14 @@
     // Settings menu items
     document.getElementById("menu-transcode")?.addEventListener("click", async () => {
       settingsMenu.classList.remove("open");
-      video.pause();
-      video.src = "";
+      releaseMedia();
       error.classList.add("hidden");
       if (isTranscoding) {
         try {
           await cleanupTranscode();
           isTranscoding = false;
           updateTranscodeCheck();
-          playWithUrl(cfg.directUrl);
+          playDirect();
         } catch (e) {
           console.error("[TC] Unable to stop transcode:", e);
           showError();
@@ -2137,8 +2039,7 @@
 
     document.getElementById("menu-restart")?.addEventListener("click", async () => {
       settingsMenu.classList.remove("open");
-      video.pause();
-      video.src = "";
+      releaseMedia();
       error.classList.add("hidden");
       try {
         await fetch(`/transcode-clear?ref=${encodeURIComponent(cfg.streamRef)}`, {
@@ -2151,12 +2052,6 @@
         console.error("[X] Error:", e);
         showError();
       }
-    });
-
-    document.getElementById("menu-bars")?.addEventListener("click", () => {
-      settingsMenu.classList.remove("open");
-      hideBars = !hideBars;
-      applyPictureCrop();
     });
 
     document.getElementById("menu-jump")?.addEventListener("click", () => {
@@ -2195,8 +2090,7 @@
 
     document.getElementById("menu-external")?.addEventListener("click", () => {
       settingsMenu.classList.remove("open");
-      video.pause();
-      video.src = "";
+      releaseMedia();
       window.location.href = `/playlist.xspf?ref=${encodeURIComponent(cfg.streamRef)}`;
     });
 
@@ -2247,31 +2141,10 @@
     });
 
     async function seekToProgress(pct) {
-      pct = Math.max(0, Math.min(pct, 1));
-      // Live clicks land on a moment of the broadcast, not a file offset.
-      if (hasLiveProgram()) {
-        seekToWallClock(programStart + pct * (programEnd - programStart));
-        updateProgress();
-        return;
-      }
-      if (hasCatchupProgram()) {
-        await seekCatchup(programStart + pct * (programEnd - programStart));
-        updateProgress();
-        return;
-      }
       const duration = timelineDuration();
       if (!duration) return;
-      const targetTime = pct * duration;
-      if (transcodeSessionId) {
-        const actualTranscodedEnd = seekOffset + transcodedDuration;
-        if (targetTime >= seekOffset && targetTime <= actualTranscodedEnd + 10) {
-          video.currentTime = targetTime - seekOffset;
-        } else {
-          await handleSeekToPosition(targetTime);
-        }
-      } else {
-        video.currentTime = targetTime;
-      }
+      await seekTimeline(Math.max(0, Math.min(pct, 1)) * duration);
+      updateProgress();
     }
 
     progressBar?.addEventListener("click", async (e) => {
@@ -2324,17 +2197,8 @@
         return;
       }
       seekContainer.classList.add("hidden");
-      if (cfg.catchup) {
-        await seekCatchup(programStart + targetTime);
-        updateProgress();
-        return;
-      }
-      const actualTranscodedEnd = seekOffset + transcodedDuration;
-      if (targetTime >= seekOffset && targetTime <= actualTranscodedEnd + 10) {
-        video.currentTime = targetTime - seekOffset;
-        return;
-      }
-      await handleSeekToPosition(targetTime);
+      await seekTimeline(targetTime);
+      updateProgress();
     });
   }
 
@@ -2342,42 +2206,40 @@
   // Cast (Chromecast)
   // ============================================================
 
+  // Puts playback on a neTV transcode a TV can fetch (Chromecast, AirPlay), from
+  // where this page is, and returns that place within the transcode's playlist.
+  // A movie's transcode starts there (resumePosition reads lastSavedPosition). An
+  // archive's starts at its own start and the receiver seeks in it: a seek here
+  // reopened the archive page (openArchiveAt), leaving the page as the cast began.
+  async function prepareRemoteStream() {
+    const position = video.currentTime + seekOffset;
+    if (transcodeSessionId) return Math.max(0, position - seekOffset);
+    const movie = cfg.isVod && !cfg.catchup;
+    if (movie && position > 5) lastSavedPosition = position;
+    await startTranscode();
+    if (!transcodeSessionId)
+      throw new Error("Could not prepare an HLS stream for the TV.");
+    // A transcode shared with another viewer plays where it is: seek it here.
+    if (movie && !(await seekVod(position)))
+      throw new Error("Could not prepare the current movie position.");
+    return Math.max(0, position - seekOffset);
+  }
+
   function setupCast() {
     castController = window.NetvCast.setup({
       serverAddress: cfg.castHost,
       getMedia: async () => {
-        const position = video.currentTime + seekOffset;
-        if (!transcodeSessionId) {
-          await startTranscode();
-          if (!transcodeSessionId)
-            throw new Error("Could not prepare an HLS stream for the TV.");
-          if (cfg.isVod && position > 0) {
-            if (!(await handleSeekToPosition(position)))
-              throw new Error("Could not prepare the current movie position.");
-          }
-        }
-        return {
-          session_id: transcodeSessionId,
-          title: cfg.mediaTitle,
-          current_time: Math.max(0, position - seekOffset),
-        };
+        const current_time = await prepareRemoteStream();
+        return { session_id: transcodeSessionId, title: cfg.mediaTitle, current_time };
       },
       getBrowserMedia: async () => {
-        const position = video.currentTime + seekOffset;
-        if (!transcodeSessionId) {
-          await startTranscode();
-          if (!transcodeSessionId)
-            throw new Error("Could not prepare an HLS stream for the TV.");
-          if (cfg.isVod && position > 0 && !(await handleSeekToPosition(position))) {
-            throw new Error("Could not prepare the current movie position.");
-          }
-        }
+        const current_time = await prepareRemoteStream();
         const playlist = adaptiveSession?.master_playlist || transcodePlaylist;
         return {
           url: new URL(playlist, window.location.origin).href,
           title: cfg.mediaTitle,
           isVod: cfg.isVod,
-          current_time: Math.max(0, position - seekOffset),
+          current_time,
         };
       },
       onBrowserStarted: async () => {
@@ -2389,15 +2251,8 @@
               console.warn("[CAST] Could not close picture-in-picture:", e),
             );
         }
-        adaptivePlayback?.destroy();
-        adaptivePlayback = null;
-        if (currentHls) {
-          currentHls.destroy();
-          currentHls = null;
-        }
-        stopProgressPolling();
-        video.removeAttribute("src");
-        video.load();
+        stopLocalPlayback();
+        releaseMedia();
         hideLoading();
         error.classList.add("hidden");
       },
@@ -2412,8 +2267,7 @@
         }
         if (status.session_id === transcodeSessionId) transcodeSession.detach();
         await cleanupTranscode();
-        video.removeAttribute("src");
-        video.load();
+        releaseMedia();
         hideLoading();
         error.classList.add("hidden");
       },
@@ -2487,13 +2341,8 @@
       btn.disabled = true;
       notify("Preparing the stream for AirPlay...");
       try {
-        const position = video.currentTime + seekOffset;
         nativeHls = true;
-        await startTranscode();
-        if (!transcodeSessionId) throw new Error("no transcode session");
-        if (cfg.isVod && position > 0 && !(await handleSeekToPosition(position))) {
-          throw new Error("could not restore position");
-        }
+        await prepareRemoteStream();
         notify("AirPlay is ready. Tap AirPlay again to choose a TV.");
       } catch (err) {
         console.warn("[AIRPLAY]", err);
@@ -2514,7 +2363,6 @@
     const settings = loadSettings();
     if (settings.volume !== undefined) video.volume = settings.volume;
     if (settings.muted !== undefined) video.muted = settings.muted;
-    if (settings.ccEnabled !== undefined) ccEnabled = settings.ccEnabled;
 
     applyCaptionStyles();
     setupPositionTracking();
@@ -2523,7 +2371,6 @@
     setupCatchup();
     setupHandoffRecording();
     setupHandoff();
-    setupPictureCrop();
     setupKeyboardControls();
     setupButtonHandlers();
     setupActivityTracking();
@@ -2560,24 +2407,13 @@
     window.addEventListener("pageshow", (event) => {
       if (event.persisted && transcodeSession.closed && !castController?.active) {
         transcodeSession.reopen();
-        if (isTranscoding) startTranscode();
-        else playWithUrl(cfg.directUrl);
+        playStream();
       }
     });
 
     // Do not open a second provider connection when returning to an active cast.
     castController.ready.then(() => {
-      if (castController.active) return;
-      if (cfg.transcodeMode === "always") {
-        startTranscode();
-      } else if (cfg.transcodeMode === "never") {
-        playWithUrl(cfg.directUrl);
-      } else {
-        playWithUrl(cfg.directUrl, () => {
-          error.classList.add("hidden");
-          startTranscode();
-        });
-      }
+      if (!castController.active) playStream();
     });
   }
 

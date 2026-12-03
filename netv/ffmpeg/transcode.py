@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequ
 from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
+    Final,
     Literal,
     NotRequired,
     Protocol,
@@ -24,7 +25,6 @@ import io
 import itertools
 import json
 import logging
-import math
 import pathlib
 import re
 import shutil
@@ -34,6 +34,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 
 from treekle import json_loads
 
@@ -41,6 +42,8 @@ from netv import proxy
 from netv.cache import (
     BarsMode,
     HwAccel,
+    MaxResolution,
+    Quality,
     ServerSettings,
     get_user_agent,
     load_user_settings,
@@ -48,7 +51,6 @@ from netv.cache import (
     remember_burst_gap,
 )
 from netv.ffmpeg.commands import (
-    SEG_PREFIX,
     build_hls_ffmpeg_cmd,
     can_remux_live,
     encoder_crop,
@@ -58,24 +60,27 @@ from netv.ffmpeg.commands import (
     get_transcode_dir,
     live_video_bitrates,
     uses_audio_passthrough,
+    vod_segment,
 )
 from netv.ffmpeg.dynamic_crop import CropTracker, DetectionReader
 from netv.ffmpeg.fast_start import (
+    LIVE_SEGMENT_SEC,
     closed_caption_master_playlist,
     dated_playlist,
     detector_command,
     encoder_command,
     first_video_pts,
-    is_hls_url,
     keyframe_replay,
     last_media_sequence,
     live_buffer_durations,
+    live_segment,
     master_playlist,
     playlist_end_pts,
     playlist_start_pts,
     ready_bitrate,
     recorder_command,
     remux_command,
+    segment_durations,
     segment_pts,
     source_command,
     splice_playlists,
@@ -84,17 +89,19 @@ from netv.ffmpeg.fast_start import (
 )
 from netv.ffmpeg.letterbox import CachedCrop, CropBox
 from netv.ffmpeg.probe import (
-    CachedAudioTrack,
+    CachedProbe,
     MediaInfo,
     SubtitleStream,
-    audio_tracks_from_cache,
-    audio_tracks_to_cache,
     has_cached_probe,
+    is_hls_url,
+    learned_shapes,
     probe_closed_captions,
+    probe_from_cache,
     probe_media,
     probe_segment,
-    remember_crop,
+    probe_to_cache,
     remember_probe,
+    remember_shapes,
     resolve_hls_master_playlist,
     restore_probe_cache_entry,
     with_audio_language,
@@ -165,8 +172,6 @@ class TranscodeSession(TypedDict, total=False):
     url: Required[str]
     last_access: float
     is_vod: bool
-    is_archive: bool
-    request_url: str
     username: str
     guests: frozenset[str]  # Other users a shared VOD session was handed to.
     source_id: str
@@ -174,8 +179,7 @@ class TranscodeSession(TypedDict, total=False):
     subtitles: list[StoredSubtitle | int]
     duration: float
     seek_offset: float
-    evicted_below: int  # VOD segments numbered below this were deleted after playback.
-    series_id: int | None
+    series_id: str | None
     episode_id: int | None
     audio_passthrough: bool
     audio_lang: str  # Preferred audio language the session was started for.
@@ -198,8 +202,13 @@ class TranscodeSession(TypedDict, total=False):
     # The crop every ffmpeg of a VOD session cuts, so its segments share a frame size;
     # for a cut live channel, the crop its current worker cuts.
     crop: CropBox
-    # The session's black-bar verdicts, from its detector: the picture players show.
+    # The session's black-bar verdicts, from its detector: the picture to cut to.
     crop_tracker: CropTracker
+    # The tracker's picture a cut VOD session's crop was last decided from, a copied
+    # session's included, whose crop stays none.
+    picture: CropBox
+    # A cut VOD session is being re-encoded at its tracker's new picture.
+    recutting: bool
     # How a VOD session's every ffmpeg encodes, decided at its start.
     vod_plan: _VodPlan
     # The process finding black bars (`crop_tracker`): in a live relay's frames, or in a
@@ -216,7 +225,7 @@ class _FastLivePlan:
     source_id: str
     user_agent: str | None
     hw: HwAccel
-    resolution: str
+    resolution: MaxResolution
     deinterlace: bool
     bandwidth_saver: bool
     # Whether the client can play Dolby audio, not whether this source has it.
@@ -270,7 +279,7 @@ class _FastLivePlan:
             and crop is None
             and can_remux_live(source, self.resolution, audio_passthrough=self.audio_passthrough)
         ):
-            return remux_command(directory, restarting=restarting, output=output), "remux"
+            return remux_command(directory, source, restarting=restarting, output=output), "remux"
         cmd = encoder_command(
             directory,
             self.hw,
@@ -342,11 +351,8 @@ class HealthResponse(TypedDict):
     caption_playlist: NotRequired[str]
 
 
-class SeekResponse(TypedDict, total=False):
-    session_id: str
-    playlist: str
+class SeekResponse(TypedDict):
     ok: bool
-    segment: int
     time: float
 
 
@@ -355,26 +361,22 @@ class SessionProgress(TypedDict):
     duration: float
 
 
-class _SessionProbe(TypedDict, total=False):
-    audio_tracks: list[CachedAudioTrack]
-    video_codec: str
-    audio_codec: str
-    pix_fmt: str
-    audio_channels: int
-    audio_sample_rate: int
-    subtitle_codecs: list[str] | None
-    width: int
-    height: int
-    video_bitrate: int
-    interlaced: bool
-
-
 # Module state.
 _transcode_sessions: dict[str, TranscodeSession] = {}
 _url_to_session: dict[str, str] = {}  # URL -> session_id (all content types)
 _transcode_lock = threading.Lock()
 _background_tasks: set[asyncio.Task[None]] = set()
 _startup_guards: dict[str, _StartupGuard] = {}  # URL -> in-flight lookup-or-start.
+# A VOD session's seeks, resumes, and re-cuts replace its ffmpeg one at a time; a lock
+# lives while one of them holds or awaits it.
+_vod_restarts: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+# The source video a cut VOD session's detector reads, as its ffmpegs copy it.
+_SOURCE_PLAYLIST: Final = "source.m3u8"
+# Seconds a VOD ffmpeg reads ahead of real time. A cut session's new shape is cut after
+# what it already encoded, so it reads little ahead: a change lands within seconds.
+_SHOWN_READ_AHEAD_SEC: Final = 120
+_CUT_READ_AHEAD_SEC: Final = 10
 
 
 # ===========================================================================
@@ -464,9 +466,8 @@ async def stop_session(
                 _spawn_background_task(stop_when_unwatched(session_id))
             return
 
-        # Archive seeks open another upstream URL, and a fast-start session
-        # cannot resume once its pipeline stops, so neither keeps a cached slot.
-        force = force or session.get("fast_start") or _is_archive_url(session["url"])
+        # A fast-start session cannot resume once its pipeline stops: no cached slot.
+        force = force or session.get("fast_start", False)
         # Skip stop if session was accessed recently (race with seeking/resume,
         # or multiple users watching same stream)
         last_access = session.get("last_access")
@@ -485,7 +486,6 @@ async def stop_session(
                 del _url_to_session[session["url"]]
 
     await _terminate_processes(processes)
-    await asyncio.to_thread(_remember_picture, session)
     if _is_fast_live(session):
         for subscription in (session.get("subscription"), session.get("detector_subscription")):
             if subscription is not None:
@@ -493,10 +493,7 @@ async def stop_session(
                 await subscription.wait_closed()
         # A recording reading this relay keeps it open until the recording ends.
         await session["relay"].release()
-        # Later sessions from this host buffer past the bursts this one saw.
-        host = parse.urlsplit(session["plan"].source_url).netloc
-        stats = session["relay"].stats
-        await asyncio.to_thread(remember_burst_gap, host, stats.burst_gap_sec, stats.delivery_sec)
+    await asyncio.to_thread(_keep_learned, session)
     if cached:
         log.info("Session %s cached (ffmpeg stopped, segments kept)", session_id)
         return
@@ -568,12 +565,13 @@ async def record_live(
         await asyncio.to_thread(path.write_bytes, sample)
         source = await asyncio.to_thread(probe_segment, str(path))
         remember_probe(url, source)
+        source = _user_audio(source, username)
         settings = get_settings()
         cmd = recorder_command(
             directory,
             settings["transcode_hw"],
-            settings.get("max_resolution", "1080p"),
-            settings.get("quality", "high"),
+            settings["max_resolution"],
+            settings["quality"],
             seconds,
             source,
         )
@@ -624,7 +622,7 @@ async def shutdown() -> None:
     processes += [recording.process for recording in recordings]
     await _terminate_processes(processes)
     for session in sessions:
-        await asyncio.to_thread(_remember_picture, session)
+        await asyncio.to_thread(_keep_learned, session)
     relays = {id(r.relay): r.relay for r in recordings}
     relays.update({id(s["relay"]): s["relay"] for s in sessions if _is_fast_live(s)})
     await asyncio.gather(*(relay.close() for relay in relays.values()))
@@ -747,7 +745,7 @@ def cleanup_and_recover_sessions() -> None:
             continue
 
         # No segments = nothing to recover.
-        if not list(d.glob(f"{SEG_PREFIX}*.ts")):
+        if not list(d.glob(vod_segment("*"))):
             shutil.rmtree(d, ignore_errors=True)
             removed += 1
             continue
@@ -756,7 +754,7 @@ def cleanup_and_recover_sessions() -> None:
         try:
             info = json_loads(info_file.read_text(), _SessionInfo)
             url = info.get("url", "")
-            if not (info.get("is_vod", False) and url) or _is_archive_url(url):
+            if not (info.get("is_vod", False) and url):
                 shutil.rmtree(d, ignore_errors=True)
                 removed += 1
                 continue
@@ -802,30 +800,8 @@ def cleanup_and_recover_sessions() -> None:
                         _url_to_session[url] = session_id
 
             # Restore probe cache.
-            if (p := info.get("probe")) is not None and "audio_tracks" in p:
-                media_info = MediaInfo(
-                    video_codec=p.get("video_codec", ""),
-                    audio_codec=p.get("audio_codec", ""),
-                    pix_fmt=p.get("pix_fmt", ""),
-                    audio_channels=p.get("audio_channels", 0),
-                    audio_sample_rate=p.get("audio_sample_rate", 0),
-                    subtitle_codecs=p.get("subtitle_codecs"),
-                    duration=info.get("duration", 0),
-                    width=p.get("width", 0),
-                    height=p.get("height", 0),
-                    video_bitrate=p.get("video_bitrate", 0),
-                    interlaced=p.get("interlaced", False),
-                    audio_tracks=audio_tracks_from_cache(p.get("audio_tracks", [])),
-                )
-                subs = [
-                    SubtitleStream(
-                        index=subtitle["index"],
-                        lang=subtitle.get("lang", "und"),
-                        name=subtitle.get("name", ""),
-                    )
-                    for subtitle in subtitles
-                    if not isinstance(subtitle, int)
-                ]
+            if (p := info.get("probe")) is not None and (cached := probe_from_cache(p)):
+                _, media_info, subs = cached
                 restore_probe_cache_entry(
                     url,
                     media_info,
@@ -936,7 +912,7 @@ def add_webvtt_timestamp_map(content: str, origin_pts: float | None) -> str:
 async def start_transcode(
     url: str,
     content_type: ContentType = "live",
-    series_id: int | None = None,
+    series_id: str | None = None,
     episode_id: int | None = None,
     series_name: str = "",
     deinterlace_fallback: bool = True,
@@ -974,6 +950,8 @@ async def start_transcode(
     Returns:
         response: Session identifier, playlist URLs, and playback metadata.
     """
+    # An archive is a channel from a past start: live, whatever the client calls it.
+    content_type = "live" if _is_archive_url(url) else content_type
     if bandwidth_saver and content_type != "live":
         raise fastapi.HTTPException(400, "Adaptive playback is only supported for live streams")
     # Until a start registers its session, a concurrent request for the URL
@@ -1162,14 +1140,6 @@ def note_segment_served(
     Returns:
         deleted: Number of segment files removed.
     """
-    stem = filename.removesuffix(".ts")
-    if stem == filename or not stem.startswith(SEG_PREFIX):
-        return 0
-    try:
-        served = int(stem[len(SEG_PREFIX) :])
-    except ValueError:
-        return 0
-    keep = math.ceil(keep_behind_sec / get_hls_segment_duration())
     with _transcode_lock:
         session = _transcode_sessions.get(session_id)
         if (
@@ -1178,20 +1148,25 @@ def note_segment_served(
             or session.get("fast_start") is True
         ):
             return 0
-        evicted_below = session.get("evicted_below", 0)
-        # Playback moved back (a seek restarted ffmpeg earlier): evict from there again.
-        if served < evicted_below:
-            evicted_below = max(0, served - keep)
-        cutoff = served - keep
-        session["evicted_below"] = max(evicted_below, cutoff)
         directory = pathlib.Path(session["dir"])
+    try:
+        listed = segment_durations((directory / "stream.m3u8").read_text())
+    except OSError:
+        return 0
+    names = [name for name, _ in listed]
+    if filename not in names:
+        return 0
     deleted = 0
-    for number in range(evicted_below, cutoff):
-        try:
-            (directory / f"{SEG_PREFIX}{number:03d}.ts").unlink()
-        except FileNotFoundError:
-            continue
-        deleted += 1
+    behind = 0.0  # Seconds from a segment's end to the served segment's start.
+    for name, duration in reversed(listed[: names.index(filename)]):
+        if behind >= keep_behind_sec:
+            # Eviction deletes a prefix of the playlist: the newest missing one ends it.
+            try:
+                (directory / name).unlink()
+            except FileNotFoundError:
+                break
+            deleted += 1
+        behind += duration
     return deleted
 
 
@@ -1224,39 +1199,15 @@ def get_session_progress(session_id: str, username: str) -> SessionProgress | No
     if session is None:
         return None
     touch_session(session_id)
-    playlist_path = pathlib.Path(session["dir"]) / playlist_file(session)
-    if not playlist_path.exists():
+    try:
+        content = (pathlib.Path(session["dir"]) / playlist_file(session)).read_text()
+    except FileNotFoundError:
         return {"segment_count": 0, "duration": 0.0}
-    durations = re.findall(r"#EXTINF:([\d.]+)", playlist_path.read_text())
+    listed = segment_durations(content)
     return {
-        "segment_count": len(durations),
-        "duration": sum(float(d) for d in durations),
+        "segment_count": len(listed),
+        "duration": sum(duration for _, duration in listed),
     }
-
-
-def crop_view(session_id: str, username: str) -> CropBox | None:
-    """The part of a session's output frame that is picture, for players to show alone.
-
-    Args:
-        session_id: Session to inspect.
-        username: Viewer asking; another user's session is not found.
-
-    Returns:
-        crop: Picture area as fractions of the output frame; None without a detector,
-            or for a cut channel, whose frames are all picture.
-
-    Raises:
-        HTTPException: 404 when the session is not the viewer's.
-    """
-    session = user_session(session_id, username)
-    if session is None:
-        raise fastapi.HTTPException(404, "Session not found")
-    # A cut channel's frames are all picture once re-encoded; until then, playing
-    # frames sized before a change would be cropped by the new shape.
-    if _is_fast_live(session) and session["plan"].bars == "cut":
-        return None
-    tracker = session.get("crop_tracker")
-    return None if tracker is None else tracker.picture
 
 
 def clear_url_session(url: str) -> str | None:
@@ -1270,70 +1221,44 @@ def clear_url_session(url: str) -> str | None:
 # ===========================================================================
 
 
+# Players seek within the session's playlist themselves; a seek past it restarts the
+# playlist there. An earlier run's segments start where its keyframes fell, which no
+# segment number tells, so none is reused.
 async def seek_transcode(
     session_id: str,
     seek_time: float,
     *,
-    min_segment_size_bytes: int = 1_000,
     playlist_wait_timeout_sec: float = 30.0,
 ) -> SeekResponse:
-    """Seek to a specific time in a VOD session.
+    """Restart a VOD session's playlist at ``seek_time`` seconds.
 
     Args:
         session_id: Existing VOD session identifier.
         seek_time: Requested position in seconds.
-        min_segment_size_bytes: Minimum complete segment size for smart seek.
         playlist_wait_timeout_sec: Deadline for the restarted playlist.
 
     Returns:
-        response: Cached playlist location or new seek position.
+        response: The position the playlist now starts at.
     """
-    info = _vod_session(session_id)
-    if info is None:
-        raise fastapi.HTTPException(404, "Session not found or not VOD")
-    if _is_archive_url(info["url"]):
-        raise fastapi.HTTPException(400, "Seek an archive by opening it at the desired start time")
-
-    seg_duration = get_hls_segment_duration()
-    segment_num = int(seek_time / seg_duration)
-
-    output_path = pathlib.Path(info["dir"])
-    target_segment = output_path / f"{SEG_PREFIX}{segment_num:03d}.ts"
-
-    # Smart seek: if target segment exists, no need to restart ffmpeg. A dead ffmpeg
-    # (crashed, or killed by a full disk) would leave the stream ending where it stopped.
-    if (
-        _is_process_alive(info["process"])
-        and target_segment.exists()
-        and target_segment.stat().st_size > min_segment_size_bytes
-    ):
-        log.info(
-            "Smart seek: segment %d exists for time %.1fs, skipping ffmpeg restart",
-            segment_num,
-            seek_time,
+    async with _vod_restart(session_id):
+        info = _vod_session(session_id)
+        if info is None:
+            raise fastapi.HTTPException(404, "Session not found or not VOD")
+        source = await asyncio.to_thread(
+            resolve_hls_master_playlist,
+            info["url"],
+            _session_source(info),
         )
-        with _transcode_lock:
-            session = _transcode_sessions.get(session_id)
-            if session is not None:
-                session["seek_offset"] = seek_time
-        _regenerate_playlist(output_path, segment_num)
-        return {"session_id": session_id, "playlist": f"/transcode/{session_id}/stream.m3u8"}
-
-    source = await asyncio.to_thread(
-        resolve_hls_master_playlist,
-        info["url"],
-        _session_source(info),
-    )
-    await _play_from(
-        session_id,
-        info,
-        source,
-        seek_time,
-        await _vod_probe(info, source),
-        role="Seek",
-        seek_wait_timeout_sec=playlist_wait_timeout_sec,
-    )
-    return {"ok": True, "segment": segment_num, "time": seek_time}
+        await _play_from(
+            session_id,
+            info,
+            source,
+            seek_time,
+            await _vod_probe(info),
+            role="Seek",
+            seek_wait_timeout_sec=playlist_wait_timeout_sec,
+        )
+    return {"ok": True, "time": seek_time}
 
 
 def report_playback_health(
@@ -1396,30 +1321,36 @@ def report_playback_health(
 
 # The read timeout turns a silent upstream into a relay end the watchdog acts on;
 # panels relaying HLS deliver TS in segment-sized bursts up to ~10 s apart.
+# HLS is remuxed into one stream; an archive is paced to play as a broadcast does.
 def _open_source(
     url: str,
     user_agent: str | None,
     source_id: str,
     timeout_sec: int = 30,
+    archive_burst_sec: float = 10.0,
 ) -> Readable:
-    """Open a session's one upstream connection: MPEG-TS directly, HLS through a remuxer."""
-    if is_hls_url(url):
+    """Open a session's one upstream connection: MPEG-TS directly, else through a remuxer."""
+    if _is_archive_url(url):
+        cmd = source_command(url, user_agent, source_id, archive_burst_sec=archive_burst_sec)
+    elif is_hls_url(url):
         # Ffmpeg reads the first-listed variant of a master playlist; pick the best one.
         # Resolved per connection: redirect targets carry tokens that expire.
-        process = subprocess.Popen(
-            source_command(resolve_hls_master_playlist(url, source_id), user_agent, source_id),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            env=proxy.ffmpeg_env(),
+        cmd = source_command(resolve_hls_master_playlist(url, source_id), user_agent, source_id)
+    else:
+        # The provider's redirects may not point the stream at this server or the LAN.
+        return safe_urlopen(
+            url,
+            timeout_sec,
+            user_agent,
+            allow_address=proxy.address_rule(url, source_id),
         )
-        return _ProcessOutput(process=process, stdout=cast(io.BufferedReader, process.stdout))
-    # The provider's redirects may not point the stream at this server or the LAN.
-    return safe_urlopen(
-        url,
-        timeout_sec,
-        user_agent,
-        allow_address=proxy.address_rule(url, source_id),
+    process = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        env=proxy.ffmpeg_env(),
     )
+    return _ProcessOutput(process=process, stdout=cast(io.BufferedReader, process.stdout))
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -1531,8 +1462,8 @@ class _VodEncoding:
     """How a VOD session's ffmpegs encode: its start, seeks, and resumes alike."""
 
     hw: HwAccel
-    max_resolution: str
-    quality: str
+    max_resolution: MaxResolution
+    quality: Quality
     bars: BarsMode
 
     @property
@@ -1542,8 +1473,8 @@ class _VodEncoding:
 
 class CachedVodPlan(TypedDict):
     hw: HwAccel
-    max_resolution: str
-    quality: str
+    max_resolution: MaxResolution
+    quality: Quality
     bars: BarsMode
     probes: bool
     deinterlace_fallback: bool
@@ -1597,15 +1528,16 @@ def _vod_plan(session: TranscodeSession) -> _VodPlan:
     return plan
 
 
-# A cropped session needs the frame size its crop was cut from; its probe is cached.
-async def _vod_probe(session: TranscodeSession, url: str) -> MediaInfo | None:
-    """The probed facts a seek or resume of ``session`` encodes ``url`` by."""
-    if not _vod_plan(session).probes and "crop" not in session:
+# A session that cuts bars needs the frame size its crop is cut from; its probe is cached.
+async def _vod_probe(session: TranscodeSession) -> MediaInfo | None:
+    """The probed facts a seek, resume, or re-cut of ``session`` encodes by."""
+    plan = _vod_plan(session)
+    if not plan.probes and not plan.encoding.detects_bars:
         return None
     media_info, _ = await asyncio.to_thread(
         functools.partial(
             probe_media,
-            url,
+            session["url"],
             session.get("series_id"),
             session.get("episode_id"),
             source_id=_session_source(session),
@@ -1614,13 +1546,19 @@ async def _vod_probe(session: TranscodeSession, url: str) -> MediaInfo | None:
     return _user_audio(media_info, session.get("username", ""))
 
 
+# A continuing ffmpeg (``subtitle_part``) writes its subtitles to files of its own,
+# timed from the session's playlist start, ``subtitle_offset`` seconds before it.
 def _vod_command(
     session: TranscodeSession,
     url: str,
     media_info: MediaInfo | None,
+    *,
+    subtitle_part: int | None,
+    subtitle_offset: float,
 ) -> list[str]:
     """The ffmpeg command adding ``url``'s segments to ``session``, before its position."""
     plan = _vod_plan(session)
+    directory = pathlib.Path(session["dir"])
     return build_hls_ffmpeg_cmd(
         url,
         plan.encoding.hw,
@@ -1628,14 +1566,21 @@ def _vod_command(
         True,
         _subtitle_streams(session.get("subtitles", [])),
         media_info,
-        plan.encoding.max_resolution,
-        plan.encoding.quality,
         get_user_agent(),
         plan.deinterlace_fallback,
-        allow_upscale=not session.get("is_archive", False),
+        max_resolution=plan.encoding.max_resolution,
+        rate=plan.encoding.quality,
         audio_passthrough=session.get("audio_passthrough", False),
         input_args=proxy.ffmpeg_input_args(url, _session_source(session)),
+        vod_read_burst_sec=(
+            _CUT_READ_AHEAD_SEC
+            if _vod_plan(session).encoding.detects_bars
+            else _SHOWN_READ_AHEAD_SEC
+        ),
         crop=session.get("crop"),
+        subtitle_part=subtitle_part,
+        subtitle_start_number=_next_number(directory, "sub*_*.vtt"),
+        subtitle_offset=subtitle_offset,
     )
 
 
@@ -1657,7 +1602,7 @@ def _before_output(command: Sequence[str], *options: str) -> list[str]:
 async def _do_start_transcode(
     url: str,
     content_type: VodType,
-    series_id: int | None,
+    series_id: str | None,
     episode_id: int | None,
     position: float,
     series_name: str = "",
@@ -1665,20 +1610,17 @@ async def _do_start_transcode(
     username: str = "",
     source_id: str = "",
     audio_passthrough: bool = False,
-    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
     *,
     use_probe_cache: bool = True,
 ) -> TranscodeResponse:
-    """Start a VOD transcode (movies, series, catchup) at ``position`` seconds in."""
-    is_archive = _is_archive_url(url)
-    request_url = url
-    # Resolve HLS master playlist to highest bandwidth variant.
-    url = await asyncio.to_thread(resolve_hls_master_playlist, url, source_id)
-
+    """Start a VOD transcode (a movie or episode) at ``position`` seconds in."""
+    # The URL a player asks for keys the session and its probe; ffmpeg reads the best
+    # variant of a master playlist, which may carry a token that changes.
+    source = await asyncio.to_thread(resolve_hls_master_playlist, url, source_id)
     settings = get_settings()
     plan = _VodPlan(
         encoding=_vod_encoding(settings),
-        probes=_probe_enabled(settings, content_type),
+        probes=settings["probe_movies" if content_type == "movie" else "probe_series"],
         deinterlace_fallback=deinterlace_fallback,
     )
     encoding = plan.encoding
@@ -1723,20 +1665,13 @@ async def _do_start_transcode(
                 subs_str,
             )
 
-    if is_archive and is_disconnected and await is_disconnected():
-        raise fastapi.HTTPException(499, "Playback request disconnected")
-
     session_id = str(uuid.uuid4())
     output_dir = tempfile.mkdtemp(
         prefix=f"netv_transcode_{session_id}_",
         dir=get_transcode_dir(),
     )
     # Decided once: every later ffmpeg of the session cuts the same crop.
-    crop = (
-        encoder_crop(media_info, encoding.max_resolution, allow_upscale=not is_archive)
-        if encoding.bars == "cut"
-        else None
-    )
+    crop = encoder_crop(media_info) if encoding.bars == "cut" else None
     stored_subtitles: list[StoredSubtitle | int] = [
         {"index": subtitle.index, "lang": subtitle.lang, "name": subtitle.name}
         for subtitle in subtitles
@@ -1747,9 +1682,7 @@ async def _do_start_transcode(
         "process": None,
         "started": time.time(),
         "url": url,
-        "request_url": request_url,
         "is_vod": True,
-        "is_archive": is_archive,
         "last_access": time.time(),
         "subtitles": stored_subtitles,
         "duration": total_duration,
@@ -1770,8 +1703,7 @@ async def _do_start_transcode(
             [{"lang": subtitle.lang, "name": subtitle.name} for subtitle in subtitles],
             encoding.max_resolution,
         )
-        if not is_archive:
-            _write_session_info(session_id, session, media_info)
+        _write_session_info(session_id, session, media_info)
     except OSError as error:
         shutil.rmtree(output_dir, ignore_errors=True)
         raise fastapi.HTTPException(500, "Could not start the transcoder") from error
@@ -1779,12 +1711,11 @@ async def _do_start_transcode(
     await _play_from(
         session_id,
         session,
-        url,
+        source,
         position,
         media_info,
         role="Transcode",
         starting=True,
-        is_disconnected=is_disconnected if is_archive else None,
     )
     return _build_session_response(session_id, _vod_session(session_id) or session)
 
@@ -1812,28 +1743,23 @@ def _write_session_info(
         "plan": _vod_plan(session).to_cache(),
     }
     if media_info is not None:
-        session_info["probe"] = {
-            "video_codec": media_info.video_codec,
-            "audio_codec": media_info.audio_codec,
-            "pix_fmt": media_info.pix_fmt,
-            "audio_channels": media_info.audio_channels,
-            "audio_sample_rate": media_info.audio_sample_rate,
-            "subtitle_codecs": media_info.subtitle_codecs,
-            "width": media_info.width,
-            "height": media_info.height,
-            "video_bitrate": media_info.video_bitrate,
-            "interlaced": media_info.interlaced,
-            "audio_tracks": audio_tracks_to_cache(media_info.audio_tracks),
-        }
+        session_info["probe"] = probe_to_cache(
+            session["started"],
+            media_info,
+            _subtitle_streams(session.get("subtitles", [])),
+        )
     if (crop := session.get("crop")) is not None:
         session_info["crop"] = crop.to_cache()
     (pathlib.Path(session["dir"]) / "session.json").write_text(json.dumps(session_info))
 
 
 # Every ffmpeg of a VOD session plays its source from a position: its start, a seek, a
-# resume. Its playlist restarts at that position's segment, numbered as the position's
-# segment, so a later seek finds the segment by its time; earlier segments stay for
-# seeks back. ffmpeg runs without -y, so the subtitle files it writes must be gone.
+# resume. Its playlist restarts at that position, replacing every earlier segment and
+# numbering its own after them, so no player holds an older segment of the same name.
+# ffmpeg runs without -y, so the subtitle files it writes must be gone.
+# With ``continuing``, ``position`` is where the session's playlist ends: ffmpeg appends
+# to it after a discontinuity, numbering on from its last segment, and the playlist
+# keeps its start.
 async def _play_from(
     session_id: str,
     session: TranscodeSession,
@@ -1843,39 +1769,57 @@ async def _play_from(
     *,
     role: str,
     starting: bool = False,
-    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    continuing: bool = False,
     playlist_wait_timeout_sec: float = 30.0,
     seek_wait_timeout_sec: float = 40.0,
 ) -> None:
     """Run the session's next ffmpeg from ``position`` seconds into ``url``."""
     directory = pathlib.Path(session["dir"])
-    segment = int(position / get_hls_segment_duration())
-    cmd = _vod_command(session, url, media_info)
-    if position > 0:
-        i_idx = cmd.index("-i")
-        cmd[i_idx:i_idx] = ["-ss", str(position)]
-        # Keep the main HLS timeline aligned with the requested input position.
-        main_output_idx = cmd.index("-max_delay")
-        cmd[main_output_idx:main_output_idx] = ["-output_ts_offset", str(-position)]
-        cmd = _before_output(cmd, "-start_number", str(segment))
-    log.info(
-        "%s ffmpeg for %s from %.1fs (seg %d): %s",
-        role,
-        session_id,
-        position,
-        segment,
-        " ".join(cmd),
-    )
+    subtitles = _subtitle_streams(session.get("subtitles", []))
+    # Stands in for the session's ffmpeg until this one is adopted; a stop meanwhile
+    # replaces it, so the new ffmpeg is not adopted into a stopped session.
+    replacing = _DeadProcess()
     try:
-        # The ffmpeg it replaces must stop writing before its files are cleared.
-        await _terminate_process(session["process"])
-        # In the loop, not a thread: a cancelled start removes the directory after it.
-        _prepare_from(
-            directory,
-            position,
-            segment,
-            len(_subtitle_streams(session.get("subtitles", []))),
+        # The ffmpeg it replaces stops first, so it writes nothing after its files are
+        # cleared; no longer the session's, its exit is no failure of the session.
+        with _transcode_lock:
+            if (current := _transcode_sessions.get(session_id)) is not None:
+                current["process"] = replacing
+        if continuing:
+            # Killed, it writes no ENDLIST a player could reload before this one
+            # appends; its playlist's end is then final.
+            await _kill_process(session["process"])
+            position = session.get("seek_offset", 0) + _calc_hls_duration(
+                directory / "stream.m3u8",
+            )
+            first = _next_number(directory, vod_segment("*"))
+        else:
+            await _terminate_process(session["process"])
+            # In the loop, not a thread: a cancelled start removes the directory after it.
+            first = _prepare_from(directory, position, len(subtitles))
+        cmd = _vod_command(
+            session,
+            url,
+            media_info,
+            subtitle_part=first if continuing else None,
+            # A restarted playlist starts at ``position``; a continued one keeps its start.
+            subtitle_offset=position - session.get("seek_offset", 0) if continuing else 0.0,
         )
+        if position > 0:
+            i_idx = cmd.index("-i")
+            cmd[i_idx:i_idx] = ["-ss", str(position)]
+            # Keep the main HLS timeline aligned with the requested input position.
+            main_output_idx = cmd.index("-max_delay")
+            cmd[main_output_idx:main_output_idx] = ["-output_ts_offset", str(-position)]
+        if continuing:
+            cmd[cmd.index("-hls_flags") + 1] += "+append_list+discont_start"
+        else:
+            cmd = _before_output(cmd, "-start_number", str(first))
+        if _vod_plan(session).encoding.detects_bars:
+            # After the input, so the main playlist stays the last argument.
+            i = cmd.index("-i") + 2
+            cmd[i:i] = _source_output(directory, first)
+        log.info("%s ffmpeg for %s from %.1fs: %s", role, session_id, position, " ".join(cmd))
         process = await _launch_ffmpeg(cmd)
     except OSError as error:
         await _abandon(session_id, session, starting=starting)
@@ -1884,7 +1828,15 @@ async def _play_from(
         await _abandon(session_id, session, starting=starting)
         raise
     with _transcode_lock:
-        adopted = _adopt(session_id, session, process, position, starting=starting)
+        adopted = _adopt(
+            session_id,
+            session,
+            process,
+            position,
+            starting=starting,
+            continuing=continuing,
+            replacing=replacing,
+        )
     if not adopted:
         await _terminate_process(process)
         raise fastapi.HTTPException(404, "Session disappeared")
@@ -1905,7 +1857,6 @@ async def _play_from(
             process,
             min_segments=2,
             timeout_sec=seek_wait_timeout_sec if position > 0 else playlist_wait_timeout_sec,
-            is_disconnected=is_disconnected,
         )
     except BaseException:
         await stop_session(session_id, force=True)
@@ -1926,21 +1877,52 @@ async def _play_from(
         raise fastapi.HTTPException(500, "Transcode failed - check server logs for details")
     log.info("%s ready: %s", role, directory / "stream.m3u8")
     _detect_vod_bars(session_id)
-    if session.get("subtitles", []):
+    if subtitles:
         get_caption_timestamp_origin(session_id)
 
 
-def _prepare_from(directory: pathlib.Path, position: float, segment: int, subtitles: int) -> None:
-    """Record ``position`` in session.json; drop the playlist, later segments, subtitles."""
+def _prepare_from(directory: pathlib.Path, position: float, subtitles: int) -> int:
+    """Record ``position``; drop the playlist, segments, subtitles; the next segment number."""
     _persist_seek_offset(directory, position)
     (directory / "stream.m3u8").unlink(missing_ok=True)
-    for seg_file in directory.glob(f"{SEG_PREFIX}*.ts"):
-        number = seg_file.stem[len(SEG_PREFIX) :]
-        if number.isdigit() and int(number) >= segment:
-            seg_file.unlink(missing_ok=True)
+    first = _next_number(directory, vod_segment("*"))
+    for seg_file in directory.glob(vod_segment("*")):
+        seg_file.unlink(missing_ok=True)
     for subtitle_file in (*directory.glob("sub*.vtt"), *directory.glob("sub*.m3u8")):
         subtitle_file.unlink(missing_ok=True)
     _write_empty_caption_playlists(str(directory), subtitles)
+    return first
+
+
+def _next_number(directory: pathlib.Path, pattern: str) -> int:
+    """The number after every numbered file ``pattern`` matches, so no ffmpeg reuses a name."""
+    numbers = [-1]
+    for path in directory.glob(pattern):
+        if found := re.search(r"(\d+)$", path.stem):
+            numbers.append(int(found.group(1)))
+    return max(numbers) + 1
+
+
+# The detector reads the source's frames: the session's own may be cut, and a cut frame
+# hides the picture a widening shape shows. Copied, they cost no decode and no second
+# upstream connection.
+def _source_output(directory: pathlib.Path, first: int) -> list[str]:
+    """Options copying an ffmpeg's source video to segments for the session's detector."""
+    return [
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+        "-f",
+        "segment",
+        "-segment_time",
+        "2",
+        "-segment_list",
+        str(directory / _SOURCE_PLAYLIST),
+        "-segment_list_type",
+        "m3u8",
+        str(directory / f"src{first}_%06d.ts"),
+    ]
 
 
 def _adopt(
@@ -1950,14 +1932,21 @@ def _adopt(
     position: float,
     *,
     starting: bool,
+    continuing: bool,
+    replacing: ManagedProcess,
 ) -> bool:
-    """Make ``process`` the session's ffmpeg; the caller holds the lock."""
+    """Make ``process`` the session's ffmpeg, in place of ``replacing``; the caller holds the lock."""
     if starting:
         _transcode_sessions[session_id] = {**session, "process": process}
-    elif (current := _transcode_sessions.get(session_id)) is not None:
-        current.update(process=process, seek_offset=position)
-        current.pop("caption_timestamp_origin", None)
+    elif (current := _transcode_sessions.get(session_id)) is not None and current.get(
+        "process",
+    ) is replacing:
+        current["process"] = process
         current.pop("finished", None)
+        # A continued playlist keeps its start; a restarted one moves its timeline.
+        if not continuing:
+            current["seek_offset"] = position
+            current.pop("caption_timestamp_origin", None)
     else:
         return False
     _url_to_session[session["url"]] = session_id
@@ -2006,22 +1995,13 @@ def _playlist_marker(path: pathlib.Path) -> tuple[int, int, int] | None:
         return None
 
 
-def _playlist_segments(path: pathlib.Path) -> set[str]:
-    return set(_listed_segments(path))
-
-
 def _listed_segments(path: pathlib.Path) -> list[str]:
-    """The segments of the playlist at ``path``, in order; none when it is unreadable."""
+    """The local segments of the playlist at ``path``, in order; none when it is unreadable."""
     try:
-        return [
-            filename
-            for line in path.read_text().splitlines()
-            if (filename := line.strip())
-            and not filename.startswith("#")
-            and pathlib.Path(filename).name == filename
-        ]
+        listed = segment_durations(path.read_text())
     except OSError:
         return []
+    return [name for name, _ in listed if pathlib.Path(name).name == name]
 
 
 def _prepare_encoder_restart(command: list[str], previous_segments: set[str]) -> list[str]:
@@ -2057,11 +2037,10 @@ async def _wait_for_fresh_fast_playlist(
             and marker != previous_marker
             and (
                 previous_segments is None
-                or len(_playlist_segments(path) - previous_segments) >= minimum_segments
+                or len(set(_listed_segments(path)) - previous_segments) >= minimum_segments
             )
             and ready_bitrate(directory, name, minimum_segments=minimum_segments)
-            and sum(map(float, re.findall(r"#EXTINF:([\d.]+)", path.read_text())))
-            >= minimum_seconds
+            and _calc_hls_duration(path) >= minimum_seconds
         ):
             return True
         await sleep(poll_interval_sec)
@@ -2142,7 +2121,7 @@ async def _replace_worker(
             await stream.start()
 
         playlist = pathlib.Path(session["dir"]) / playlist_file(session)
-        segments = _playlist_segments(playlist)
+        segments = set(_listed_segments(playlist))
         replacement = await _launch_worker(
             session_id,
             session,
@@ -2304,6 +2283,9 @@ async def _check_fast_live_session(session_id: str, session: TranscodeSession) -
     now = time.monotonic()
 
     stream = session["relay"]
+    # An archive ends with its program; its workers then finish their playlists.
+    if stream.finished and stream.error is None and _is_archive_url(session["url"]):
+        return
     input_alive = not stream.finished
     stale_after = session.get("watchdog_stale_after", 10)
     last_byte_at = stream.stats.last_byte_at
@@ -2367,14 +2349,16 @@ def _retire_session(session: TranscodeSession) -> list[ManagedProcess | None]:
     # The watchdog stops a session it cannot restart; it must finish that stop.
     if task is not None and task is not asyncio.current_task():
         task.cancel()
-    # A cached VOD session's resume launches its next detector.
-    return [session.get("process"), session.pop("detector", None)]
+    # A cached VOD session's resume launches its next detector. An ffmpeg launching to
+    # replace its process finds it gone and stops (``_adopt``).
+    process, session["process"] = session["process"], None
+    return [process, session.pop("detector", None)]
 
 
 async def _start_or_reuse(
     url: str,
     content_type: ContentType,
-    series_id: int | None,
+    series_id: str | None,
     episode_id: int | None,
     series_name: str,
     deinterlace_fallback: bool,
@@ -2391,12 +2375,8 @@ async def _start_or_reuse(
     """Reuse the URL's session or start one; callers hold the URL's startup guard."""
     # A quality change replaces the current stream; release its slot first.
     existing = _get_existing_session(url)
-    # An archive request names its own start.
-    position = 0.0 if _is_archive_url(url) else position
     if existing is not None:
         owner = existing.session.get("username")
-        if _is_archive_url(url) and owner != username:
-            raise fastapi.HTTPException(409, "This archive is playing on another device.")
         if bandwidth_saver:
             if owner != username:
                 raise fastapi.HTTPException(404, "Session not found")
@@ -2417,7 +2397,6 @@ async def _start_or_reuse(
             return _adaptive_session_response(existing.session_id)
         if (
             content_type != "live"
-            and not _is_archive_url(url)
             and existing.session.get("username") == username
             and existing.session.get("audio_lang") != _audio_lang(username)
         ):
@@ -2429,7 +2408,9 @@ async def _start_or_reuse(
             log.info("Found valid existing VOD session %s", existing.session_id)
             result = await _reuse_vod_session(existing.session_id, url, position)
             if result:
-                _admit(existing.session_id, username)
+                with _transcode_lock:
+                    if (admitted := _transcode_sessions.get(existing.session_id)) is not None:
+                        admitted["guests"] = admitted.get("guests", frozenset()) | {username}
                 return result
 
     if existing is not None:
@@ -2476,7 +2457,6 @@ async def _start_or_reuse(
             username,
             source_id,
             audio_passthrough=audio_passthrough,
-            is_disconnected=is_disconnected,
         )
     except fastapi.HTTPException:
         if not probe_was_cached:
@@ -2493,7 +2473,6 @@ async def _start_or_reuse(
             username,
             source_id,
             audio_passthrough=audio_passthrough,
-            is_disconnected=is_disconnected,
             use_probe_cache=False,  # pragma: no mutate[truthiness]
         )
 
@@ -2532,13 +2511,13 @@ class _SessionInfo(TypedDict, total=False):
     subtitle_indices: list[int]
     duration: float
     seek_offset: float
-    series_id: int | None
+    series_id: str | None
     episode_id: int | None
     username: str
     source_id: str
     audio_passthrough: bool
     audio_lang: str
-    probe: _SessionProbe
+    probe: CachedProbe
     crop: CachedCrop
     plan: Required[CachedVodPlan]
 
@@ -2603,8 +2582,7 @@ async def _start_fast_live(
             "playback_policy": PlaybackPolicy(bandwidth_saver=bandwidth_saver),
             "live_recovery": LiveRecoveryPolicy(),
             # Full-quality requirement a saver session must sustain to recover.
-            "recovery_bitrate": live_video_bitrates(settings.get("max_resolution", "1080p"))[1]
-            * 1.1,
+            "recovery_bitrate": live_video_bitrates(settings["max_resolution"]).peak * 1.1,
             "fast_start": True,
             "viewers": {},
             "viewer_joined": asyncio.Event(),
@@ -2661,7 +2639,7 @@ async def _start_fast_live(
         content = (pathlib.Path(directory) / "low.m3u8").read_text()
         # Clients hold two of the longest waits for new output: a segment, or a burst gap.
         reserve, playback_buffer = live_buffer_durations(
-            [burst_gap, *(float(value) for value in re.findall(r"#EXTINF:([\d.]+)", content))],
+            [burst_gap, *(duration for _, duration in segment_durations(content))],
         )
         with _transcode_lock:
             _require_current(session_id, session)
@@ -2705,6 +2683,7 @@ async def _launch_worker(
     captions = asyncio.ensure_future(asyncio.to_thread(probe_closed_captions, str(path)))
     source = await asyncio.to_thread(probe_segment, str(path))
     remember_probe(session["url"], source)
+    source = _user_audio(source, session.get("username", ""))
     if fresh_relay:
         history = stream.history()
         origin_time = stream.stats.first_byte_at or time.time()
@@ -2782,8 +2761,7 @@ def _detect_vod_bars(session_id: str) -> None:
 # hold before it is cropped are often already buffered. It probes that replay for the
 # frame size, a second at a time as it grows: some H.264 channels send their parameter
 # sets seconds into the stream, so the worker's one-keyframe sample can lack them. A VOD
-# session's detector reads its segments, a copied stream's included, whose frames its
-# ffmpeg never decodes.
+# session's detector reads the source video its ffmpegs copy (``_source_output``).
 async def _launch_detector(
     session_id: str,
     session: TranscodeSession,
@@ -2821,7 +2799,16 @@ async def _launch_detector(
     # worker already cuts.
     tracker = session.get("crop_tracker")
     if tracker is None or tracker.size != (source.width, source.height):
-        tracker = CropTracker(width=source.width, height=source.height)
+        tracker = CropTracker(
+            width=source.width,
+            height=source.height,
+            aspect=source.aspect,
+            shapes=learned_shapes(
+                session["url"],
+                series_id=session.get("series_id"),
+                episode_id=session.get("episode_id"),
+            ),
+        )
     with _transcode_lock:
         current = _transcode_sessions.get(session_id) is session
         if current:
@@ -2844,14 +2831,15 @@ async def _launch_detector(
 
 
 def _first_segment(directory: str) -> bytes:
-    """The first segment a VOD session's playlist lists; empty before one is readable."""
-    names = _listed_segments(pathlib.Path(directory) / "stream.m3u8")
+    """The first source segment a VOD session's ffmpeg copied; empty before one is readable."""
+    names = _listed_segments(pathlib.Path(directory) / _SOURCE_PLAYLIST)
     try:
         return (pathlib.Path(directory) / names[0]).read_bytes() if names else b""
     except OSError:
         return b""
 
 
+# Each is deleted once read: nothing else reads them.
 async def _feed_segments(
     session_id: str,
     session: TranscodeSession,
@@ -2860,11 +2848,11 @@ async def _feed_segments(
     poll_interval_sec: float = 1.0,
     sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
 ) -> None:
-    """Write each segment the session's playlist lists, once, to the detector's stdin."""
+    """Write each source segment the session's ffmpegs copy, once, to the detector's stdin."""
     stdin = process.stdin
     if stdin is None:
         raise ValueError("Expected process.stdin is not None.")
-    playlist = pathlib.Path(session["dir"]) / "stream.m3u8"
+    playlist = pathlib.Path(session["dir"]) / _SOURCE_PLAYLIST
     fed: set[str] = set()
     try:
         while process.returncode is None:
@@ -2888,11 +2876,13 @@ async def _feed_segments(
 
 
 def _read_segment(path: pathlib.Path) -> bytes | None:
-    """The segment at ``path``; None once a seek deleted it."""
+    """The segment at ``path``, which is deleted; None once gone."""
     try:
-        return path.read_bytes()
+        segment = path.read_bytes()
     except OSError:
         return None
+    path.unlink(missing_ok=True)
+    return segment
 
 
 async def _follow_detections(
@@ -2908,9 +2898,102 @@ async def _follow_detections(
     while line := await process.stdout.readline():
         if (detection := reader.feed(line)) is None:
             continue
+        before = tracker.picture
         tracker.feed(detection)
-        if _is_fast_live(session) and _recut_due(session_id, session):
-            _spawn_background_task(_recut(session_id, session))
+        if tracker.picture != before:
+            log.info(
+                "Session %s detected %s at %.1fs: picture %s",
+                session_id,
+                detection,
+                detection.pts,
+                tracker.picture,
+            )
+        if _is_fast_live(session):
+            if _recut_due(session_id, session):
+                _spawn_background_task(_recut(session_id, session))
+        elif _vod_recut_due(session_id, session, tracker):
+            _spawn_background_task(_recut_vod(session_id, session))
+
+
+def _vod_recut_due(session_id: str, session: TranscodeSession, tracker: CropTracker) -> bool:
+    """Whether a cut VOD session must continue at its tracker's new picture."""
+    with _transcode_lock:
+        if (
+            _transcode_sessions.get(session_id) is not session
+            or session.get("recutting", False)
+            or tracker.picture == session.get("picture", CropBox())
+        ):
+            return False
+        session["recutting"] = True
+        return True
+
+
+# Its playlist keeps every segment a player may have listed; new ones follow its end, as
+# a resume's do. A seek or resume meanwhile waits, then replaces this ffmpeg in turn.
+async def _recut_vod(session_id: str, session: TranscodeSession) -> None:
+    """Continue a cut VOD session's playlist at its tracker's picture."""
+    try:
+        async with _vod_restart(session_id):
+            with _transcode_lock:
+                tracker = session.get("crop_tracker")
+                if (
+                    _transcode_sessions.get(session_id) is not session
+                    or tracker is None
+                    or session.get("finished", False)
+                    or not _is_process_alive(session["process"])
+                ):
+                    return
+                picture = tracker.picture
+                session["picture"] = picture
+                snapshot = session.copy()
+            media_info = await _vod_probe(snapshot)
+            # Sized by the detector, as a live cut is: a probe may find no frame size.
+            width, height = tracker.size
+            if media_info is not None:
+                media_info = replace(media_info, width=width, height=height)
+            crop = (
+                None if media_info is None else encoder_crop(replace(media_info, shapes=(picture,)))
+            )
+            with _transcode_lock:
+                if crop is None:
+                    session.pop("crop", None)
+                else:
+                    session["crop"] = crop
+                snapshot = session.copy()
+            await asyncio.to_thread(_write_session_info, session_id, snapshot, media_info)
+            end = snapshot.get("seek_offset", 0) + await asyncio.to_thread(
+                _calc_hls_duration,
+                pathlib.Path(snapshot["dir"]) / "stream.m3u8",
+            )
+            source = await asyncio.to_thread(
+                resolve_hls_master_playlist,
+                snapshot["url"],
+                _session_source(snapshot),
+            )
+            await _play_from(
+                session_id,
+                snapshot,
+                source,
+                end,
+                media_info,
+                role="Recut",
+                continuing=True,
+            )
+        log.info("VOD session %s cut its picture to %s from %.1fs", session_id, crop, end)
+    except (fastapi.HTTPException, OSError) as error:
+        log.warning("VOD session %s could not cut its picture: %s", session_id, error)
+    finally:
+        with _transcode_lock:
+            session.pop("recutting", None)
+
+
+def _vod_restart(session_id: str) -> asyncio.Lock:
+    """The lock a VOD session's ffmpeg replacements take turns by."""
+    with _transcode_lock:
+        lock = _vod_restarts.get(session_id)
+        if lock is None:
+            lock = _vod_restarts[session_id] = asyncio.Lock()
+        return lock
 
 
 def _recut_due(session_id: str, session: FastLiveSession) -> bool:
@@ -2956,9 +3039,9 @@ def _relay_url(url: str, source_id: str) -> str:
     return url
 
 
-def _live_resolution(settings: ServerSettings, *, bandwidth_saver: bool) -> str:
+def _live_resolution(settings: ServerSettings, *, bandwidth_saver: bool) -> MaxResolution:
     """The resolution a live worker encodes: the configured maximum, or at most 720p for saver."""
-    maximum = settings.get("max_resolution", "1080p")
+    maximum = settings["max_resolution"]
     if bandwidth_saver and maximum != "480p":
         return "720p"
     return maximum
@@ -3126,8 +3209,8 @@ async def _prestart(
 
 
 def _audio_lang(username: str) -> str:
-    """The user's preferred audio language; English when unset."""
-    return load_user_settings(username).get("audio_lang", "en") if username else ""
+    """The user's preferred audio language; "" plays the file's default track."""
+    return load_user_settings(username)["audio_lang"] if username else ""
 
 
 def _user_audio(media_info: MediaInfo | None, username: str) -> MediaInfo | None:
@@ -3135,30 +3218,18 @@ def _user_audio(media_info: MediaInfo | None, username: str) -> MediaInfo | None
     return with_audio_language(media_info, _audio_lang(username))
 
 
-# An archive's URL names one airing, which no later transcode plays.
-def _remember_picture(session: TranscodeSession) -> None:
-    """Cache the widest picture a VOD session's detector approved, for later transcodes."""
+# An archive's URL names one airing, which no later session plays.
+def _remember_shapes(session: TranscodeSession) -> None:
+    """Cache the shapes the session's detector approved, for later sessions of its URL."""
     tracker = session.get("crop_tracker")
-    if (
-        not session.get("is_vod", False)
-        or _is_archive_url(session["url"])
-        or tracker is None
-        or (widest := tracker.widest) is None
-    ):
+    if tracker is None or _is_archive_url(session["url"]):
         return
-    remember_crop(
+    remember_shapes(
         session["url"],
-        widest.inside(session.get("crop", CropBox())),
+        list(tracker.shapes),
         series_id=session.get("series_id"),
         episode_id=session.get("episode_id"),
     )
-
-
-def _admit(session_id: str, username: str) -> None:
-    with _transcode_lock:
-        session = _transcode_sessions.get(session_id)
-        if session is not None:
-            session["guests"] = session.get("guests", frozenset()) | {username}
 
 
 async def _stop_if_unwatched(url: str) -> None:
@@ -3180,7 +3251,7 @@ def _served_playlist(session: FastLiveSession) -> str:
         if point is not None:
             with _transcode_lock:
                 session["splice_point"] = point
-    return splice_playlists(low, content, point, list_size=get_live_hls_list_size(1.0))
+    return splice_playlists(low, content, point, list_size=get_live_hls_list_size(LIVE_SEGMENT_SEC))
 
 
 # A stopped worker's ffmpeg no longer deletes its own; its playlist is kept so no later
@@ -3193,7 +3264,7 @@ def _drop_unserved_segments(session_id: str, session: FastLiveSession) -> None:
     listed = set(served.splitlines())
     still: list[str] = []
     for name in session.get("retired", []):
-        segments = list(pathlib.Path(session["dir"]).glob(f"{name}_*.ts"))
+        segments = list(pathlib.Path(session["dir"]).glob(live_segment(name, "*")))
         for segment in segments:
             if segment.name not in listed:
                 # Gone already when the session stopped meanwhile.
@@ -3330,7 +3401,6 @@ async def _wait_for_playlist(
     process: ManagedProcess,
     min_segments: int = 1,
     timeout_sec: float = 30.0,
-    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
     *,
     poll_interval_sec: float = 0.2,
     min_segment_size_bytes: int = 1_000,
@@ -3340,15 +3410,13 @@ async def _wait_for_playlist(
     output_dir = playlist_path.parent
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        if is_disconnected and await is_disconnected():
-            raise fastapi.HTTPException(499, "Playback request disconnected")
         if process.returncode is not None:
             return False
         if playlist_path.exists():
             content = playlist_path.read_text()
             seg_count = content.count("#EXTINF")
             if seg_count >= min_segments:
-                seg_files = list(output_dir.glob(f"{SEG_PREFIX}*.ts"))
+                seg_files = list(output_dir.glob(vod_segment("*")))
                 if len(seg_files) >= min_segments:
                     first_seg = min(seg_files, key=lambda f: f.name)
                     if first_seg.stat().st_size > min_segment_size_bytes and _is_process_alive(
@@ -3359,13 +3427,13 @@ async def _wait_for_playlist(
     return False
 
 
-def _calc_hls_duration(playlist_path: pathlib.Path, segment_count: int) -> float:
-    """Calculate HLS duration from playlist or estimate from segment count."""
-    if playlist_path.exists():
-        durations = re.findall(r"#EXTINF:([\d.]+)", playlist_path.read_text())
-        if durations:
-            return sum(float(d) for d in durations)
-    return segment_count * get_hls_segment_duration()
+def _calc_hls_duration(playlist_path: pathlib.Path) -> float:
+    """Seconds the playlist at ``playlist_path`` lists; 0 before it is written."""
+    try:
+        content = playlist_path.read_text()
+    except FileNotFoundError:
+        return 0.0
+    return sum(duration for _, duration in segment_durations(content))
 
 
 def _build_subtitle_tracks(
@@ -3392,9 +3460,9 @@ def _build_subtitle_tracks(
 
 def _caption_master_playlist(
     sub_info: Sequence[SubtitleInfo],
-    max_resolution: str,
+    max_resolution: MaxResolution,
 ) -> str:
-    _, maximum_bitrate = live_video_bitrates(max_resolution)
+    maximum_bitrate = live_video_bitrates(max_resolution).peak
     lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
     used_names: dict[str, int] = {}
     for i, subtitle in enumerate(sub_info):
@@ -3424,7 +3492,7 @@ def _caption_attribute(value: str, fallback: str) -> str:
 def _write_caption_master(
     output_dir: str,
     sub_info: Sequence[SubtitleInfo],
-    max_resolution: str,
+    max_resolution: MaxResolution,
 ) -> pathlib.Path | None:
     if not sub_info:
         return None
@@ -3464,80 +3532,31 @@ def _caption_playlist_url(
 def _caption_timestamp_origin(output_dir: str) -> float | None:
     playlist_path = pathlib.Path(output_dir) / "stream.m3u8"
     try:
-        lines = playlist_path.read_text().splitlines()
+        listed = segment_durations(playlist_path.read_text())
     except OSError:
         return None
-
     elapsed = 0.0
-    duration = 0.0
-    for line in lines:
-        value = line.strip()
-        if value.startswith("#EXTINF:"):
-            with contextlib.suppress(ValueError):
-                duration = float(value.removeprefix("#EXTINF:").split(",", 1)[0])
+    for name, duration in listed:
+        if pathlib.Path(name).name != name:
             continue
-        if not value or value.startswith("#") or pathlib.Path(value).name != value:
-            continue
-        pts = segment_pts(pathlib.Path(output_dir) / value)
+        pts = segment_pts(pathlib.Path(output_dir) / name)
         if pts is not None:
             return pts - elapsed
         elapsed += duration
-        duration = 0.0
     return None
-
-
-def _regenerate_playlist(
-    output_dir: pathlib.Path,
-    start_segment: int,
-    *,
-    min_segment_size_bytes: int = 1_000,
-) -> None:
-    """Regenerate HLS playlist starting from a specific segment (for smart seek)."""
-    playlist_path = output_dir / "stream.m3u8"
-    seg_duration = get_hls_segment_duration()
-
-    # Find all existing segments from start_segment onwards.
-    segments = []
-    for seg_file in sorted(output_dir.glob(f"{SEG_PREFIX}*.ts")):
-        try:
-            seg_num = int(seg_file.stem[len(SEG_PREFIX) :])
-            if seg_num >= start_segment and seg_file.stat().st_size > min_segment_size_bytes:
-                segments.append((seg_num, seg_file.name))
-        except ValueError:
-            pass
-
-    if not segments:
-        return
-
-    # Build playlist.
-    lines = [
-        "#EXTM3U",
-        "#EXT-X-VERSION:3",
-        f"#EXT-X-TARGETDURATION:{int(seg_duration) + 1}",
-        f"#EXT-X-MEDIA-SEQUENCE:{start_segment}",
-        "#EXT-X-PLAYLIST-TYPE:EVENT",
-    ]
-
-    for _, seg_name in segments:
-        lines.append(f"#EXTINF:{seg_duration:.6f},")
-        lines.append(seg_name)
-
-    playlist_path.write_text("\n".join(lines) + "\n")
-    log.debug("Regenerated playlist with %d segments starting at %d", len(segments), start_segment)
 
 
 def _build_session_response(session_id: str, session: TranscodeSession) -> TranscodeResponse:
     """The response handing the VOD session ``session`` to a player."""
     playlist_path = pathlib.Path(session["dir"]) / "stream.m3u8"
     subtitles = session.get("subtitles", [])
-    segments = list(playlist_path.parent.glob(f"{SEG_PREFIX}*.ts"))
     response: TranscodeResponse = {
         "session_id": session_id,
         "playlist": f"/transcode/{session_id}/stream.m3u8",
         "subtitles": _build_subtitle_tracks(session_id, subtitles),
         "duration": session.get("duration", 0),
         "seek_offset": session.get("seek_offset", 0),
-        "transcoded_duration": _calc_hls_duration(playlist_path, len(segments)),
+        "transcoded_duration": _calc_hls_duration(playlist_path),
     }
     caption_playlist = _caption_playlist_url(session_id, session["dir"], subtitles)
     if caption_playlist is not None:
@@ -3637,49 +3656,66 @@ async def _reuse_vod_session(
             sleep=sleep,
         )
         return _build_session_response(existing_id, session)
-    # An archive's URL names one airing; reopening it plays it afresh.
-    if _is_archive_url(url) or not any(playlist_path.parent.glob(f"{SEG_PREFIX}*.ts")):
+    if not any(playlist_path.parent.glob(vod_segment("*"))):
         await stop_session(existing_id, force=True)
         with _transcode_lock:
             _url_to_session.pop(url, None)
         return None
     start = session.get("seek_offset", 0)
-    if session.get("finished") is True and (
-        start <= position < start + _calc_hls_duration(playlist_path, 0)
-    ):
+    end = start + _calc_hls_duration(playlist_path)
+    holds = start <= position < end
+    if session.get("finished") is True and holds:
         log.info("Returning cached session %s (seek_offset=%.1f)", existing_id, start)
         return _build_session_response(existing_id, session)
-    log.info("Resuming session %s from %.1fs", existing_id, position)
+    # Its segments play while the next ffmpeg continues them from where they end.
+    log.info("Resuming session %s from %.1fs", existing_id, end if holds else position)
     source = await asyncio.to_thread(
         resolve_hls_master_playlist,
         url,
         _session_source(session),
     )
     try:
-        await _play_from(
-            existing_id,
-            session,
-            source,
-            position,
-            await _vod_probe(session, source),
-            role="Resume",
-        )
+        async with _vod_restart(existing_id):
+            await _play_from(
+                existing_id,
+                session,
+                source,
+                end if holds else position,
+                await _vod_probe(session),
+                role="Resume",
+                continuing=holds,
+            )
     except fastapi.HTTPException:
         # It stopped the session; a fresh start opens the source anew.
         return None
     return _build_session_response(existing_id, _vod_session(existing_id) or session)
 
 
-def _probe_enabled(settings: ServerSettings, content_type: VodType) -> bool:
-    """Whether settings ask for probing ``content_type``."""
-    return settings["probe_movies"] if content_type == "movie" else settings["probe_series"]
-
-
 def _vod_encoding(settings: ServerSettings) -> _VodEncoding:
     """The encoding the server settings ask of VOD transcodes."""
     return _VodEncoding(
         hw=settings["transcode_hw"],
-        max_resolution=settings.get("max_resolution", "1080p"),
-        quality=settings.get("quality", "high"),
+        max_resolution=settings["max_resolution"],
+        quality=settings["quality"],
         bars=settings["bars_vod"],
     )
+
+
+def _keep_learned(session: TranscodeSession) -> None:
+    """Save what an ending session learned for later ones of its stream and its host."""
+    _remember_shapes(session)
+    if _is_fast_live(session):
+        # Later sessions from this host buffer past the bursts this one saw.
+        host = parse.urlsplit(session["plan"].source_url).netloc
+        stats = session["relay"].stats
+        remember_burst_gap(host, stats.burst_gap_sec, stats.delivery_sec)
+
+
+async def _kill_process(process: ManagedProcess | None) -> None:
+    """Stop a process with SIGKILL: an ffmpeg so stopped writes no trailer."""
+    if process is None or not _is_process_alive(process):
+        return
+    with contextlib.suppress(ProcessLookupError, OSError):
+        process.kill()
+    with contextlib.suppress(Exception):
+        await process.wait()

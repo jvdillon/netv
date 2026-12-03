@@ -63,14 +63,26 @@ from starlette.responses import StreamingResponse
 from starlette.types import Scope
 from treekle import MutablePlainTree, ReadError, from_plain, json_loads
 
-from netv import auth, cache, catchup, chromecast, db, epg, handoff, imdb, playlists, proxy
+from netv import (
+    auth,
+    cache,
+    catchup,
+    chromecast,
+    db,
+    epg,
+    handoff,
+    imdb,
+    migrate,
+    playlists,
+    proxy,
+)
 from netv.auth import TokenClaims, create_token, verify_password, verify_token
 from netv.cache import (
     AVAILABLE_ENCODERS,
     SearchFilters,
     Source,
     UserSettings,
-    clamp_live_dvr_mins,
+    clamp_minutes,
     clear_all_caches,
     clear_all_file_caches,
     get_cache,
@@ -93,31 +105,33 @@ from netv.cache import (
     update_source_epg_url,
 )
 from netv.epg import fetch_epg
-from netv.ffmpeg import commands, probe, transcode
+from netv.ffmpeg import commands, probe, subtitle_parts, transcode
 from netv.ffmpeg.fast_start import add_live_start_offset, blocking_master, with_blocking_reload
 from netv.m3u import (
     cached_live_data,
     cached_series_data,
     cached_vod_data,
+    epg_urls,
     fetch_m3u,
     fetch_source_live_data,
     fetch_source_vod_data,
-    get_first_xtream_client,
     get_refresh_in_progress,
     get_xtream_client_by_source,
+    guide_url,
     load_all_live_data,
     load_series_data,
     load_vod_data,
+    xtream_live_url,
 )
 from netv.playback_policy import PlaybackHealth
 from netv.util import configure_logging, safe_urlopen
 from netv.xtream import (
     ProviderRecord,
-    XtreamClient,
     category_ids,
     list_field,
-    live_stream_url,
     record_field,
+    split_id,
+    tagged_id,
     text_field,
 )
 
@@ -136,8 +150,7 @@ log = logging.getLogger(__name__)
 _epg_subscribers: set[asyncio.Queue[str]] = set()
 _shutdown_event: asyncio.Event | None = None  # Set during shutdown to close SSE.
 
-# Login rate limiting: track failed attempts per IP.
-_login_attempts: dict[str, list[float]] = {}
+_login_guard = auth.LoginGuard()
 
 
 # =============================================================================
@@ -160,33 +173,6 @@ def _create_templates() -> Jinja2Templates:
     return templates
 
 
-def sr_engine_dir() -> pathlib.Path:
-    """Return the TensorRT engine directory, honoring ``SR_ENGINE_DIR``."""
-    # The FFmpeg/TensorRT build writes engines to this vendor location, not Netv state.
-    return pathlib.Path(os.environ.get("SR_ENGINE_DIR", "~/ffmpeg_build/models")).expanduser()
-
-
-def get_sr_models(model_name: str = "2x-nomosuni-compact") -> list[str]:
-    """Return the model when at least one matching TensorRT engine is installed.
-
-    Args:
-        model_name: Super-resolution model whose engines are searched.
-
-    Returns:
-        models: The model name when an engine exists, otherwise empty.
-    """
-    engine_dir = sr_engine_dir()
-    if not engine_dir.exists():
-        return []
-    pattern = f"{model_name}_*p_fp16.engine"
-    return [model_name] if next(engine_dir.glob(pattern), None) else []
-
-
-def is_sr_available() -> bool:
-    """Check if AI Upscale is available (at least one TensorRT engine exists)."""
-    return len(get_sr_models()) > 0
-
-
 _epg_fetch_lock = threading.Lock()
 _EPG_MIN_LOOKAHEAD = timedelta(hours=6)
 
@@ -202,6 +188,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         ready: Control while background workers serve the application.
     """
     cache.initialize()
+    migrate.run()
     # Initialize EPG database.
     epg.init(cache.CACHE_DIR)
     imdb.init()
@@ -209,7 +196,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Initialize transcoding module with settings callback.
     commands.init(
         load_server_settings,
-        sr_engine_dir=str(sr_engine_dir()) if is_sr_available() else "",
+        sr_engine_dir=str(commands.sr_engine_dir()) if commands.installed_sr_models() else "",
     )
 
     _kill_orphaned_ffmpeg()
@@ -237,7 +224,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         _preload_live()
         # Pruning needs the live streams to know how far back archives reach.
         _prune_epg()
-        # EPG needs epg_urls from live data, so run after.
+        # A playlist's guide URL is kept by its live fetch, so run after.
         _preload_epg()
 
     threading.Thread(target=load_all, daemon=True).start()
@@ -307,21 +294,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
                         def do_refresh(src: Source = source, k: str = key):
                             try:
-                                epg_url = None
-                                if src.type == "xtream":
-                                    client = XtreamClient(
-                                        base_url=src.url,
-                                        username=src.username,
-                                        password=src.password,
-                                    )
-                                    epg_url = client.epg_url
-                                elif src.type == "m3u":
-                                    _, _, epg_url = fetch_m3u(src.url, src.id)
-                                elif src.type == "epg":
-                                    epg_url = src.url
-                                if epg_url is not None and epg_url:
-                                    _fetch_all_epg([(epg_url, src.epg_timeout, src.id)])
-                                    log.info("Scheduled EPG refresh complete for %s", src.name)
+                                _refresh_source_epg(src)
                             except Exception as e:
                                 log.error("Scheduled EPG refresh failed for %s: %s", src.name, e)
                             finally:
@@ -401,11 +374,10 @@ def _preload_live() -> None:
     get_refresh_in_progress().add("guide_load")
     try:
         log.info("Preloading live data")
-        cats, streams, epg_urls = load_all_live_data()
+        cats, streams = load_all_live_data()
         with get_cache_lock():
             get_cache()["live_categories"] = cats
             get_cache()["live_streams"] = streams
-            get_cache()["epg_urls"] = epg_urls
         log.info("Live data loaded")
     finally:
         get_refresh_in_progress().discard("guide_load")
@@ -414,9 +386,9 @@ def _preload_live() -> None:
 def _preload_epg() -> None:
     """Load guide listings and notify waiting SSE subscribers."""
     try:
-        epg_urls = get_cache().get("epg_urls", [])
-        if epg_urls:
-            load_all_epg(epg_urls)
+        urls = epg_urls()
+        if urls:
+            load_all_epg(urls)
             log.info("EPG data loaded: %d programs", epg.get_program_count())
             for q in list(_epg_subscribers):
                 with contextlib.suppress(Exception):
@@ -496,12 +468,7 @@ def get_current_user(request: Request) -> TokenClaims | None:
         return None
     # Checked per request: a deleted account, a changed password, or a LAN-only
     # account away from home ends the session.
-    return auth.session_user(token, _client_address(request))
-
-
-def _client_address(request: Request) -> str:
-    """The client's IP address; uvicorn takes it from a trusted proxy's header."""
-    return request.client.host if request.client else ""
+    return auth.session_user(token, auth.client_address(request))
 
 
 def require_auth(request: Request) -> TokenClaims:
@@ -605,19 +572,14 @@ async def login(
         username: Account name.
         password: Submitted account password.
     """
-    ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(ip)
-    # Guesses from many addresses add up against the account they target, but only
-    # from away: strangers cannot lock an account's owner out at home.
-    account = "" if auth.is_home_address(_client_address(request)) else f"account:{username}"
-    if account:
-        _check_rate_limit(account, max_attempts=20)
+    address = auth.client_address(request)
+    if _login_guard.blocked(address, username):
+        raise HTTPException(429, "Too many login attempts, try again later")
     # Both checks, always, with one answer: a LAN-only account's right password
     # tried from away must not be told apart from a wrong one.
-    valid = verify_password(username, password)
-    if not (valid and auth.allowed_from(username, _client_address(request))):
-        for key in (ip, account) if account else (ip,):
-            _login_attempts.setdefault(key, []).append(time.time())
+    valid = verify_password(username, password) and auth.allowed_from(username, address)
+    _login_guard.record(address, username, valid=valid)
+    if not valid:
         return RedirectResponse("/login?error=invalid", status_code=303)
     response = RedirectResponse("/", status_code=303)
     _start_session(request, response, username)
@@ -723,7 +685,7 @@ async def guide_page(
             },
         )
 
-    unavailable_groups = _unavailable_groups(username)
+    unavailable_groups = auth.unavailable_groups(username)
     categories = [
         c for c in get_cache().get("live_categories", []) if _live_allowed(c, unavailable_groups)
     ]
@@ -733,7 +695,7 @@ async def guide_page(
     # Sidebar: "All Channels" (shared playlists, then the settings filter),
     # then each playlist and category on its own - same as the Apple apps.
     user_settings = load_user_settings(username)
-    saved_filter_list = user_settings.get("guide_filter", [])
+    saved_filter_list = user_settings["guide_filter"]
     cat_by_id = {str(c["category_id"]): c for c in categories}
     playlist_cats = _playlist_categories()
     default_cats = _default_guide_cats(saved_filter_list, playlist_cats)
@@ -759,7 +721,7 @@ async def guide_page(
     names.update({c["category_id"]: c["category_name"] for c in playlist_cats})
 
     # Selection: URL (?cats=<id>, empty = all) > saved selection > all.
-    saved_view = user_settings.get("guide_selected_cats")
+    saved_view = user_settings["guide_selected_cats"]
     if cats_in_url:
         requested = cats
     else:
@@ -786,7 +748,7 @@ async def guide_page(
 
     # Virtual scrolling: only render first batch, JS fetches rest on scroll
     # When disabled, render all rows server-side.
-    virtual_scroll_enabled = user_settings.get("virtual_scroll", True)
+    virtual_scroll_enabled = user_settings["virtual_scroll"]
     initial_batch_size = 50 if virtual_scroll_enabled else total_count
     grid_data = _build_guide_rows(streams, 0, initial_batch_size, window_start, window_end)
 
@@ -837,7 +799,7 @@ async def guide_page(
             "offset": offset,
             "window_start": window_start.strftime("%Y-%m-%d %H:%M"),
             "epg_error": get_cache().get("epg_error"),
-            "stale_guides": _stale_guides(get_cache().get("epg_urls", []), now.timestamp()),
+            "stale_guides": _stale_guides(epg_urls(), now.timestamp()),
             "epg_loading": epg_loading,
             "channel_count": len(grid_data),
             "total_count": total_count,  # For virtual scrolling.
@@ -880,8 +842,7 @@ async def guide_rows_api(
     # (like the Apple apps) also get the shared playlists unless exact is set.
     requested = [c.strip() for c in cats.split(",") if c.strip()]
     if not requested:
-        user_settings = load_user_settings(username)
-        requested = user_settings.get("guide_filter", [])
+        requested = load_user_settings(username)["guide_filter"]
     if not exact and not any(playlists.is_playlist_id(c) for c in requested):
         requested = _default_guide_cats(requested)
     cats = ",".join(requested)
@@ -935,7 +896,7 @@ async def guide_rows_api(
         shown = streams[start : start + count]
         urls = [
             text_field(s, "direct_url")
-            or (live_stream_url(s) if s.get("source_type") == "xtream" else "")
+            or (xtream_live_url(s) if s.get("source_type") == "xtream" else "")
             for s in shown
         ]
         # Off the event loop: telling home streams apart resolves their hosts.
@@ -998,7 +959,7 @@ class _BrowseRow(TypedDict):
 async def vod_page(
     request: Request,
     user: Annotated[TokenClaims, Depends(require_auth)],
-    category: int | None = None,
+    category: str | None = None,
     sort: str | None = None,
 ):
     # Load from file cache if not in memory (async to avoid blocking)
@@ -1019,7 +980,7 @@ async def vod_page(
 async def vod_cards(
     request: Request,
     user: Annotated[TokenClaims, Depends(require_auth)],
-    category: int,
+    category: str,
     sort: str | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=120)] = 120,
@@ -1043,7 +1004,7 @@ async def vod_favorite_cards(
 async def series_page(
     request: Request,
     user: Annotated[TokenClaims, Depends(require_auth)],
-    category: int | None = None,
+    category: str | None = None,
     sort: str | None = None,
 ):
     # Load from file cache if not in memory (async to avoid blocking)
@@ -1064,7 +1025,7 @@ async def series_page(
 async def series_cards(
     request: Request,
     user: Annotated[TokenClaims, Depends(require_auth)],
-    category: int,
+    category: str,
     sort: str | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=120)] = 120,
@@ -1087,36 +1048,29 @@ async def series_favorite_cards(
 @app.get("/series/{series_id}", response_class=HTMLResponse)
 async def series_detail_page(
     request: Request,
-    series_id: int,
+    series_id: str,
     user: Annotated[TokenClaims, Depends(require_auth)],
     refresh: bool = False,
 ):
     username = user["sub"]
 
     # Check access for this specific series and get source_id.
-    source_id = ""
     cached_series = next(
-        (s for s in get_cache().get("series", []) if str(s.get("series_id")) == str(series_id)),
+        (s for s in get_cache().get("series", []) if text_field(s, "series_id") == series_id),
         None,
     )
-    if cached_series is not None:
-        source_id = text_field(cached_series, "source_id")
-        unavailable_groups = _unavailable_groups(username)
-        if f"series:{source_id}" in unavailable_groups:
-            raise HTTPException(403, "Access to this series is restricted")
-
-    # Use the series' source, fall back to first Xtream source.
-    xtream = get_xtream_client_by_source(source_id) if source_id else None
-    if not xtream:
-        xtream = get_first_xtream_client()
-    if not xtream:
-        raise HTTPException(404, "No Xtream source configured")
-    cache_key = f"series_info_{source_id}_{series_id}" if source_id else f"series_info_{series_id}"
+    source_id, upstream = split_id(series_id)
+    if f"series:{source_id}" in auth.unavailable_groups(username):
+        raise HTTPException(403, "Access to this series is restricted")
+    xtream = get_xtream_client_by_source(source_id)
+    if xtream is None:
+        raise HTTPException(404, "This series' source is not configured")
+    cache_key = f"series_info_{source_id}_{upstream}"
     try:
         series_data = await asyncio.to_thread(
             get_cached_info,
             cache_key,
-            lambda: xtream.get_series_info(series_id),
+            lambda: xtream.get_series_info(upstream),
             refresh,
         )
     except (error.URLError, TimeoutError) as e:
@@ -1187,7 +1141,7 @@ async def series_detail_page(
 @app.get("/movie/{stream_id}", response_class=HTMLResponse)
 async def movie_detail_page(
     request: Request,
-    stream_id: int,
+    stream_id: str,
     user: Annotated[TokenClaims, Depends(require_auth)],
 ):
     username = user["sub"]
@@ -1199,11 +1153,11 @@ async def movie_detail_page(
         get_cache()["vod_streams"] = vod_streams
 
     vod_streams = get_cache().get("vod_streams", [])
-    movie = next((m for m in vod_streams if m.get("stream_id") == stream_id), None)
+    movie = next((m for m in vod_streams if text_field(m, "stream_id") == stream_id), None)
     versions: list[Version] = []
     shown: Shown | None = None
     if movie is not None:
-        unavailable = _unavailable_groups(username)
+        unavailable = auth.unavailable_groups(username)
         if f"movies:{text_field(movie, 'source_id')}" in unavailable:
             raise HTTPException(403, "Access to this movie is restricted")
         title = imdb.same_title(movie)
@@ -1217,20 +1171,15 @@ async def movie_detail_page(
             key=_listing_order,
         )
         # Each version's details tell them apart (bitrate, length); all load at once.
-        detailed = await asyncio.gather(
-            *(
-                _with_vod_details(m, text_field(m, "source_id"), _int_value(m.get("stream_id")))
-                for m in listings
-            ),
-        )
+        detailed = await asyncio.gather(*(_with_vod_details(m) for m in listings))
         catalog_movie = movie
         movie = detailed[listings.index(movie)]
         # Off the event loop: the rating and year are read from the database.
         shown = await asyncio.to_thread(_shown_detail, catalog_movie, movie)
         versions = [
             {
-                "id": _int_value(d.get("stream_id")),
-                "href": f"/movie/{_int_value(d.get('stream_id'))}",
+                "id": text_field(d, "stream_id"),
+                "href": f"/movie/{text_field(d, 'stream_id')}",
                 "label": _version_label(d),
                 "current": d is movie,
             }
@@ -1282,7 +1231,7 @@ async def movie_detail_page(
 class Version(TypedDict):
     """One of the provider's listings of a movie or series, as its page offers it."""
 
-    id: int
+    id: str
     href: str
     label: str
     current: bool
@@ -1425,7 +1374,7 @@ async def old_player_page(
     request: Request,
     kind: str,
     stream_id: str,
-    series_id: int = 0,
+    series_id: str = "",
 ) -> RedirectResponse:
     """Move a ``/play/<kind>/<id>`` link to the stream's one-segment path.
 
@@ -1442,8 +1391,14 @@ async def old_player_page(
         content_type = _play_kind(kind)
     except ValueError as error:
         raise HTTPException(404, "Stream not found") from error
+    # An earlier release's ids did not name their source; an episode's own id never does.
     if content_type == "live":
         stream_id = await asyncio.to_thread(_current_live_id, stream_id)
+        stream_id = migrate.LegacyIds.of("live").tagged(stream_id)
+    elif content_type == "movie":
+        stream_id = migrate.LegacyIds.of("movies").tagged(stream_id)
+    if series_id:
+        series_id = migrate.LegacyIds.of("series").tagged(series_id)
     path = _play_path(content_type, stream_id, series_id=series_id)
     kept = [(k, v) for k, v in request.query_params.multi_items() if k in ("start", "handoff")]
     return RedirectResponse(f"{path}?{parse.urlencode(kept)}" if kept else path, 308)
@@ -1502,7 +1457,7 @@ async def player_page(
     await asyncio.to_thread(handoff.cancel, username, handoff_id if stream_type == "live" else "")
 
     # Check user's group access.
-    unavailable_groups = _unavailable_groups(username)
+    unavailable_groups = auth.unavailable_groups(username)
     log.info(
         "Access check: user=%s type=%s source_id=%s unavailable=%s",
         username,
@@ -1516,20 +1471,15 @@ async def player_page(
             live: ProviderRecord = {"source_id": info.source_id, "category_ids": info.category_ids}
             if not _live_allowed(live, unavailable_groups):
                 raise HTTPException(403, "Access to this channel is restricted")
-        elif stream_type == "movie" and info.source_id:
-            if f"movies:{info.source_id}" in unavailable_groups:
-                raise HTTPException(403, "Access to movies is restricted")
-        elif (
-            stream_type == "series"
-            and info.source_id
-            and f"series:{info.source_id}" in unavailable_groups
-        ):
+        elif stream_type == "movie" and f"movies:{info.source_id}" in unavailable_groups:
+            raise HTTPException(403, "Access to movies is restricted")
+        elif stream_type == "series" and f"series:{info.source_id}" in unavailable_groups:
             raise HTTPException(403, "Access to series is restricted")
 
     log.info("Play %s/%s: %s", stream_type, stream_id, info.url)
 
     if stream_type == "live":
-        await asyncio.to_thread(record_live_view, username, info.source_id, stream_id)
+        await asyncio.to_thread(record_live_view, username, stream_id)
 
     is_catchup = bool(info.catchup_start)
     server_settings = load_server_settings()
@@ -1602,18 +1552,17 @@ async def player_page(
             "program_desc": info.program_desc,
             "program_start": info.program_start,
             "program_end": info.program_end,
-            "captions_enabled": user_settings.get("captions_enabled", False),
+            "captions_enabled": user_settings["captions_enabled"],
             "resume_position": resume_position,
             "series_id": target.series_id or None,
             "episode_id": episode_id,
             "series_name": series_name,
-            "cc_lang": user_settings.get("cc_lang", ""),
-            "audio_lang": user_settings.get("audio_lang", "en"),
-            "cc_style": user_settings.get("cc_style", {}),
-            "cast_host": user_settings.get("cast_host", ""),
+            "cc_lang": user_settings["cc_lang"],
+            "audio_lang": user_settings["audio_lang"],
+            "cc_style": user_settings["cc_style"],
+            "cast_host": user_settings["cast_host"],
             "next_episode_url": next_episode_url,
             "deinterlace_fallback": info.deinterlace_fallback,
-            "source_id": info.source_id,
             "content_access": _get_content_access(username),
             "catchup_days": info.catchup_days,
             "catchup_start": info.catchup_start,
@@ -1652,7 +1601,7 @@ async def pretune_api(
     if not info.url:
         raise HTTPException(404, "Stream not found")
     live: ProviderRecord = {"source_id": info.source_id, "category_ids": info.category_ids}
-    if not _live_allowed(live, _unavailable_groups(username)):
+    if not _live_allowed(live, auth.unavailable_groups(username)):
         raise HTTPException(403, "Access to this channel is restricted")
     _require_visible_source(username, info.url, info.source_id)
     if chromecast.manager.owns_url(info.url):
@@ -1684,11 +1633,11 @@ class _PlayTarget:
 
     kind: transcode.ContentType
     stream_id: str
-    series_id: int = 0
+    series_id: str = ""
 
 
 # The same stream always gets the same link; the database remembers what it plays.
-def _play_path(kind: transcode.ContentType, stream_id: str, *, series_id: int = 0) -> str:
+def _play_path(kind: transcode.ContentType, stream_id: str, *, series_id: str = "") -> str:
     """The player URL of a channel, movie, or episode: ten characters naming nothing."""
     digest = hashlib.sha256(f"{kind}:{series_id}:{stream_id}".encode()).digest()
     link = base64.b32encode(digest).decode()[:10].lower()
@@ -1718,7 +1667,7 @@ async def live_program_api(
         stream = _find_live_stream(stream_id)
         if stream is None or not _live_stream_filter(user["sub"])(stream):
             raise HTTPException(404, "Stream not found")
-        return _get_current_program(_live_epg_id(stream))
+        return _get_current_program(stream)
 
     program = await asyncio.to_thread(lookup)
     no_program: CurrentProgram = {"title": "", "desc": "", "start": 0.0, "end": 0.0}
@@ -1746,16 +1695,10 @@ async def live_catchup_api(
         if stream is None or not _live_stream_filter(user["sub"])(stream):
             raise HTTPException(404, "Stream not found")
         days = catchup.archive_days(stream)
-        epg_id = _live_epg_id(stream)
-        if not days or not epg_id:
+        if not days:
             return {"days": days, "programs": []}
         now = datetime.now(timezone.utc)
-        programs = epg.get_programs_in_range(
-            epg_id,
-            now - timedelta(days=days),
-            now,
-            text_field(stream, "source_id"),
-        )
+        programs = _stream_programs(stream, now - timedelta(days=days), now)
         return {
             "days": days,
             "programs": [
@@ -1805,11 +1748,10 @@ async def search_page(
         # Load live data (run in thread to avoid blocking)
         if live:
             if "live_streams" not in get_cache():
-                cats, streams, epg_urls = await asyncio.to_thread(load_all_live_data)
+                cats, streams = await asyncio.to_thread(load_all_live_data)
                 with get_cache_lock():
                     get_cache()["live_categories"] = cats
                     get_cache()["live_streams"] = streams
-                    get_cache()["epg_urls"] = epg_urls
             # All matches: the limit applies after every kind is merged and sorted.
             results["live"] = _matching_names(
                 get_cache().get("live_streams", []),
@@ -1863,7 +1805,7 @@ async def search_page(
     user_settings = load_user_settings(username)
 
     # Filter results based on user access.
-    unavailable_groups = _unavailable_groups(username)
+    unavailable_groups = auth.unavailable_groups(username)
 
     # Filter live results by category access.
     results["live"] = [s for s in results["live"] if _live_allowed(s, unavailable_groups)]
@@ -1877,7 +1819,7 @@ async def search_page(
     ]
 
     # Apply user's category filters from settings.
-    guide_filter = user_settings.get("guide_filter", [])
+    guide_filter = user_settings["guide_filter"]
     if guide_filter:
         guide_filter_set = set(guide_filter)
         results["live"] = [
@@ -1886,13 +1828,13 @@ async def search_page(
             if any(str(cat_id) in guide_filter_set for cat_id in list_field(s, "category_ids"))
         ]
 
-    vod_filter = user_settings.get("vod_filter", [])
+    vod_filter = user_settings["vod_filter"]
     if vod_filter:
         vod_filter_set = set(vod_filter)
         results["vod"] = [s for s in results["vod"] if str(s.get("category_id")) in vod_filter_set]
     results["vod"] = _one_per_title(results["vod"], per_category=False)
 
-    series_filter = user_settings.get("series_filter", [])
+    series_filter = user_settings["series_filter"]
     if series_filter:
         series_filter_set = set(series_filter)
         results["series"] = [
@@ -1902,8 +1844,9 @@ async def search_page(
 
     # Choices made here persist; a search that makes none reuses the last ones.
     _remember_sort(username, user_settings, _sort_choice(sort))
-    chosen_sort = _sort_choice(user_settings.get("results_sort", "alpha"))
-    saved_filters = user_settings.get("search_filters")
+    # Before any choice, search sorts by name.
+    chosen_sort = _sort_choice(user_settings["results_sort"]) or "alpha"
+    saved_filters = user_settings["search_filters"]
     filters = _search_filters(request.query_params, saved_filters)
     if filters != (saved_filters or _search_filters({}, None)):
         user_settings["search_filters"] = filters
@@ -1949,29 +1892,6 @@ async def search_page(
     )
 
 
-@app.get("/stream/{stream_type}/{stream_id}")
-async def stream_redirect(
-    stream_type: str,
-    stream_id: int,
-    user: Annotated[TokenClaims, Depends(require_auth)],
-    ext: str = "",
-):
-    xtream = get_first_xtream_client()
-    if not xtream:
-        raise HTTPException(404, "No Xtream source configured")
-    first_xtream = next((s for s in get_sources() if s.type == "xtream"), None)
-    if first_xtream and first_xtream.id in _hidden_sources(user.get("sub", "")):
-        raise HTTPException(403, "Access to this source is restricted")
-    url = xtream.build_stream_url(stream_type, stream_id, ext)
-    ref = await asyncio.to_thread(
-        _stream_ref,
-        user["sub"],
-        url,
-        "" if first_xtream is None else first_xtream.id,
-    )
-    return RedirectResponse(_direct_path(ref, url), status_code=302)
-
-
 # A known extension tells the player how to play a relayed stream; others carry none.
 _MEDIA_SUFFIXES: Final = frozenset(
     (".m3u8", ".ts", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".wmv", ".flv"),
@@ -1996,9 +1916,13 @@ async def direct_stream(request: Request, ref: str, name: str):
     target = await asyncio.to_thread(auth.stream_ref_target, ref)
     if target is None:
         raise HTTPException(403, "This stream link is not valid. Reload the player page.")
-    if not await asyncio.to_thread(auth.allowed_from, target.username, _client_address(request)):
+    if not await asyncio.to_thread(
+        auth.allowed_from,
+        target.username,
+        auth.client_address(request),
+    ):
         raise HTTPException(403, "This stream is not available from here")
-    _require_visible_source(target.username, target.url)
+    _require_visible_source(target.username, target.url, target.source_id)
     limits = cast(proxy.RelayLimits, request.app.state.relay_limits)
     if not limits.acquire(target.username):
         raise HTTPException(429, "Too many streams at once")
@@ -2025,7 +1949,7 @@ async def playlist_xspf(
         user: Authenticated viewer claims.
         ref: ``auth.stream_ref`` from the player page.
     """
-    location = str(request.base_url).rstrip("/") + _direct_path(ref, _issued_url(ref, user["sub"]))
+    location = str(request.base_url).rstrip("/") + _direct_path(ref, _issued(ref, user["sub"]).url)
     content = f"""<?xml version="1.0" encoding="UTF-8"?>
 <playlist xmlns="http://xspf.org/ns/0/" version="1">
   <trackList><track><location>{xml_escape(location)}</location></track></trackList>
@@ -2048,11 +1972,10 @@ async def transcode_start(
     user: Annotated[TokenClaims, Depends(require_auth)],
     ref: str = "",
     content_type: transcode.ContentType = "live",
-    series_id: int | None = None,
+    series_id: str | None = None,
     episode_id: int | None = None,
     series_name: str = "",
     deinterlace_fallback: str = "1",  # "1" or "0"
-    source_id: str = "",
     bandwidth_saver: bool = False,
     audio_passthrough: bool = False,  # `client` decodes AC-3/E-AC-3.
     min_segments: Annotated[int, Query(ge=1, le=2)] = 2,
@@ -2069,7 +1992,6 @@ async def transcode_start(
         episode_id: Episode identifier for probe caching.
         series_name: Series display name.
         deinterlace_fallback: Whether deinterlacing is enabled when probing is skipped.
-        source_id: Source used for access checks and stream limits.
         bandwidth_saver: Request the lower-bandwidth rendition.
         audio_passthrough: Whether the client decodes Dolby audio.
         min_segments: Live segments to wait for: 1 for a client that holds its own
@@ -2078,8 +2000,10 @@ async def transcode_start(
     """
     username = user.get("sub", "")
     # The server opens this URL, so it must be one a player page issued to this
-    # user: otherwise any account could point ffmpeg at internal hosts or files.
-    url = _issued_url(ref, username)
+    # user: otherwise any account could point ffmpeg at internal hosts or files. Its
+    # source, which access and stream limits follow, is the one that listed it.
+    target = _issued(ref, username)
+    url, source_id = target.url, target.source_id
     if chromecast.manager.owns_url(url):
         raise HTTPException(
             409,
@@ -2155,16 +2079,6 @@ async def transcode_progress(
     return progress
 
 
-@app.get("/transcode/crop/{session_id}")
-async def transcode_crop(
-    session_id: str,
-    user: Annotated[TokenClaims, Depends(require_auth)],
-):
-    """Get the picture area of the session's frames, so the player can hide black bars."""
-    crop = await asyncio.to_thread(transcode.crop_view, session_id, user["sub"])
-    return {"crop": None if crop is None else crop.to_cache()}
-
-
 @app.get("/transcode/{session_id}/{filename}")
 async def transcode_file(
     request: Request,
@@ -2200,7 +2114,7 @@ async def transcode_file(
         raise HTTPException(404, "File not found")
 
     transcode.touch_session(session_id)
-    transcode.note_segment_served(session_id, safe_filename)
+    await asyncio.to_thread(transcode.note_segment_served, session_id, safe_filename)
 
     # Log Chromecast requests.
     ua = request.headers.get("user-agent", "")
@@ -2212,7 +2126,11 @@ async def transcode_file(
         fast_start = session.get("fast_start", False)
         if fast_start and filename == "low.m3u8" and blocking and hls_msn is not None:
             await transcode.wait_for_segment(session_id, hls_msn)
-        content = file_path.read_text()
+        content = (
+            subtitle_parts.joined_playlist(file_path)
+            if re.fullmatch(r"sub\d+\.m3u8", filename)
+            else file_path.read_text()
+        )
         if fast_start and filename == "low.m3u8":
             content = add_live_start_offset(
                 transcode.dated_fast_playlist(
@@ -2262,13 +2180,8 @@ async def subtitle_file(request: Request, session_id: str, filename: str):
     _require_owner_here(request, session.get("username", ""))
     file_path = pathlib.Path(session["dir"]) / safe_filename
     # A file without cues yet is served empty at once: the player polls every 0.5 s.
-    try:
-        content = file_path.read_text() if file_path.exists() else "WEBVTT\n\n"
-    except (UnicodeDecodeError, OSError):
-        # File may be partially written or corrupted.
-        content = "WEBVTT\n\n"
     return Response(
-        content=content,
+        content=subtitle_parts.joined_vtt(file_path),
         media_type="text/vtt",
         headers={"Access-Control-Allow-Origin": "*"},
     )
@@ -2295,7 +2208,6 @@ async def transcode_stop(
         _require_session_user(session_id, user)
     if chromecast.manager.owns_session(session_id):
         return {"status": "casting"}
-    force = force or (session is not None and session.get("is_archive", False))
     if force and session is not None and session.get("username") != user["sub"]:
         raise HTTPException(404, "Session not found")
     await transcode.stop_session(session_id, force=force, viewer=viewer)
@@ -2324,7 +2236,7 @@ async def transcode_clear(
         ref: ``auth.stream_ref`` of the upstream URL identifying the cached session.
         user: Authenticated viewer claims.
     """
-    url = _issued_url(ref, user["sub"])
+    url = _issued(ref, user["sub"]).url
     if chromecast.manager.owns_url(url):
         raise HTTPException(409, "Stop casting before restarting this transcode.")
     session_id = transcode.clear_url_session(url)
@@ -2339,8 +2251,8 @@ async def settings_page(request: Request, user: Annotated[TokenClaims, Depends(r
     username = user.get("sub", "")
     is_admin = auth.is_admin(username)
     server_settings = load_server_settings()
-    sr_model_name = "2x-nomosuni-compact"
-    sr_models = get_sr_models(sr_model_name)
+    sr_model_name = commands.SR_MODEL
+    sr_models = commands.installed_sr_models()
     sr_model = (
         sr_model_name if server_settings.get("sr_model", "") and sr_model_name in sr_models else ""
     )
@@ -2364,7 +2276,7 @@ async def settings_page(request: Request, user: Annotated[TokenClaims, Depends(r
     source_names = {s["id"]: s["name"] for s in server_settings["sources"]}
 
     # Filter categories based on user's unavailable groups.
-    unavailable_groups = _unavailable_groups(username)
+    unavailable_groups = auth.unavailable_groups(username)
     all_live_cats = get_cache().get("live_categories", [])
     live_categories = [cat for cat in all_live_cats if _live_allowed(cat, unavailable_groups)]
     vod_categories = [
@@ -2389,12 +2301,11 @@ async def settings_page(request: Request, user: Annotated[TokenClaims, Depends(r
             "home_networks": ", ".join(auth.home_networks()),
             "transcode_mode": server_settings["transcode_mode"],
             "transcode_hw": server_settings["transcode_hw"],
-            "max_resolution": server_settings.get("max_resolution", "1080p"),
-            "quality": server_settings.get("quality", "high"),
+            "max_resolution": server_settings["max_resolution"],
+            "quality": server_settings["quality"],
             "vod_transcode_cache_mins": server_settings["vod_transcode_cache_mins"],
             "live_dvr_mins": server_settings["live_dvr_mins"],
             "transcode_dir": server_settings["transcode_dir"],
-            "probe_live": server_settings["probe_live"],
             "probe_movies": server_settings["probe_movies"],
             "probe_series": server_settings["probe_series"],
             "bars_live": server_settings["bars_live"],
@@ -2402,7 +2313,7 @@ async def settings_page(request: Request, user: Annotated[TokenClaims, Depends(r
             "user_agent_preset": server_settings["user_agent_preset"],
             "user_agent_custom": server_settings["user_agent_custom"],
             "available_encoders": AVAILABLE_ENCODERS,
-            "sr_available": is_sr_available(),
+            "sr_available": bool(sr_models),
             "sr_models": sr_models,
             "sr_model": sr_model,
             "sr_model_name": sr_model_name,
@@ -2411,20 +2322,20 @@ async def settings_page(request: Request, user: Annotated[TokenClaims, Depends(r
             "current_user": username,
             "is_admin": is_admin,
             # User settings.
-            "captions_enabled": user_settings.get("captions_enabled", False),
-            "virtual_scroll": user_settings.get("virtual_scroll", True),
-            "sort_live_by_views": user_settings.get("sort_live_by_views", True),
+            "captions_enabled": user_settings["captions_enabled"],
+            "virtual_scroll": user_settings["virtual_scroll"],
+            "sort_live_by_views": user_settings["sort_live_by_views"],
             "live_categories": live_categories,
             "vod_categories": vod_categories,
             "series_categories": series_categories,
             "source_names": source_names,
-            "selected_cats": user_settings.get("guide_filter", []),
-            "selected_vod_cats": user_settings.get("vod_filter", []),
-            "selected_series_cats": user_settings.get("series_filter", []),
-            "cc_lang": user_settings.get("cc_lang", ""),
-            "audio_lang": user_settings.get("audio_lang", "en"),
-            "cc_style": user_settings.get("cc_style", {}),
-            "cast_host": user_settings.get("cast_host", ""),
+            "selected_cats": user_settings["guide_filter"],
+            "selected_vod_cats": user_settings["vod_filter"],
+            "selected_series_cats": user_settings["series_filter"],
+            "cc_lang": user_settings["cc_lang"],
+            "audio_lang": user_settings["audio_lang"],
+            "cc_style": user_settings["cc_style"],
+            "cast_host": user_settings["cast_host"],
             "content_access": _get_content_access(username),
         },
     )
@@ -2602,12 +2513,11 @@ async def guide_refresh(user: Annotated[TokenClaims, Depends(require_auth)]):
     def refresh_live():
         try:
             log.info("Live refresh: fetching channels")
-            cats, streams, epg_urls = load_all_live_data()
+            cats, streams = load_all_live_data()
             with get_cache_lock():
                 get_cache()["live_categories"] = cats
                 get_cache()["live_streams"] = streams
-                get_cache()["epg_urls"] = epg_urls
-            save_file_cache("live_data", {"cats": cats, "streams": streams, "epg_urls": epg_urls})
+            save_file_cache("live_data", {"cats": cats, "streams": streams})
             log.info("Live refresh: complete (%d categories, %d streams)", len(cats), len(streams))
         except Exception as e:
             log.error("Live refresh failed: %s", e)
@@ -2616,11 +2526,10 @@ async def guide_refresh(user: Annotated[TokenClaims, Depends(require_auth)]):
 
     def refresh_epg():
         try:
-            epg_urls = get_cache().get("epg_urls", [])
-            if epg_urls:
-                log.info("EPG refresh: fetching %d sources", len(epg_urls))
-                epg.clear()
-                count = _fetch_all_epg(epg_urls)
+            urls = epg_urls()
+            if urls:
+                log.info("EPG refresh: fetching %d sources", len(urls))
+                count = _fetch_all_epg(urls)
                 with get_cache_lock():
                     get_cache().pop("epg_error", None)
                 log.info("EPG refresh: complete (%d programs)", count)
@@ -2682,7 +2591,7 @@ async def settings_refresh_source(
         try:
             if refresh_type == "live":
                 log.info("Refreshing live data for source: %s", source.name)
-                cats, streams, epg_url, timeout = fetch_source_live_data(source)
+                cats, streams, _, _ = fetch_source_live_data(source)
                 # Update cache by replacing this source's data.
                 with get_cache_lock():
                     existing_cats = [
@@ -2695,20 +2604,11 @@ async def settings_refresh_source(
                         for s in get_cache().get("live_streams", [])
                         if s.get("source_id") != source_id
                     ]
-                    existing_epg = [e for e in get_cache().get("epg_urls", []) if e[2] != source_id]
                     new_cats = existing_cats + cats
                     new_streams = existing_streams + streams
-                    new_epg = existing_epg + (
-                        [] if epg_url is None or epg_url == "" else [(epg_url, timeout, source_id)]
-                    )
                     get_cache()["live_categories"] = new_cats
                     get_cache()["live_streams"] = new_streams
-                    get_cache()["epg_urls"] = new_epg
-                # Save to file cache.
-                save_file_cache(
-                    "live_data",
-                    {"cats": new_cats, "streams": new_streams, "epg_urls": new_epg},
-                )
+                save_file_cache("live_data", {"cats": new_cats, "streams": new_streams})
                 log.info(
                     "Live refresh complete for %s: %d cats, %d streams",
                     source.name,
@@ -2722,13 +2622,7 @@ async def settings_refresh_source(
                     source.name,
                     source.epg_timeout,
                 )
-                epg_url = source.epg_url or (source.url if source.type == "epg" else "")
-                if epg_url:
-                    epg.clear_source(source_id)
-                    count = _fetch_all_epg([(epg_url, source.epg_timeout, source_id)])
-                    log.info("EPG refresh complete for %s: %d programs", source.name, count)
-                else:
-                    log.warning("No EPG URL for source: %s", source.name)
+                _refresh_source_epg(source)
 
             elif refresh_type == "vod" and source.type == "xtream":
                 log.info("Refreshing VOD for source: %s", source.name)
@@ -2774,15 +2668,7 @@ async def settings_refresh_source(
                     new_streams = existing_streams + streams
                     get_cache()["live_categories"] = new_cats
                     get_cache()["live_streams"] = new_streams
-                    epg_urls = get_cache().get("epg_urls", [])
-                save_file_cache(
-                    "live_data",
-                    {
-                        "cats": new_cats,
-                        "streams": new_streams,
-                        "epg_urls": epg_urls,
-                    },
-                )
+                save_file_cache("live_data", {"cats": new_cats, "streams": new_streams})
                 log.info(
                     "M3U refresh complete for %s: %d cats, %d streams",
                     source.name,
@@ -2879,7 +2765,7 @@ def cast_start(
 ):
     username = user.get("sub", "")
     settings = load_user_settings(username)
-    address = data.server_url.strip() or settings.get("cast_host", "") or str(request.base_url)
+    address = data.server_url.strip() or settings["cast_host"] or str(request.base_url)
     if "://" not in address:
         address = f"{request.url.scheme}://{address}"
     origin = chromecast.media_origin(address)
@@ -2924,12 +2810,12 @@ async def get_user_prefs(user: Annotated[TokenClaims, Depends(require_auth)]):
     settings = load_user_settings(username)
     return {
         "favorites": _page_favorites(settings),
-        "cc_lang": settings.get("cc_lang", ""),
-        "audio_lang": settings.get("audio_lang", "en"),
-        "cc_style": settings.get("cc_style", {}),
-        "cast_host": settings.get("cast_host", ""),
-        "virtual_scroll": settings.get("virtual_scroll", True),
-        "sort_live_by_views": settings.get("sort_live_by_views", True),
+        "cc_lang": settings["cc_lang"],
+        "audio_lang": settings["audio_lang"],
+        "cc_style": settings["cc_style"],
+        "cast_host": settings["cast_host"],
+        "virtual_scroll": settings["virtual_scroll"],
+        "sort_live_by_views": settings["sort_live_by_views"],
     }
 
 
@@ -2964,6 +2850,30 @@ async def set_favorite(
         entries[update["id"]] = _stored_entry(entry)
     save_user_settings(username, settings)
     return {"favorites": _page_favorites(settings)}
+
+
+@app.post("/api/favorites/order")
+async def order_favorites(
+    request: Request,
+    user: Annotated[TokenClaims, Depends(require_auth)],
+):
+    """Save the order a user dragged their movie or series favorites into.
+
+    Args:
+        request: Request carrying the ``_FavoriteOrder`` body.
+        user: Authenticated viewer claims identifying the favorites owner.
+    """
+    body = await request.body()
+    if len(body) > 64 * 1024:
+        raise HTTPException(400, "Request too large")
+    try:
+        update = from_plain(json_loads(body), _FavoriteOrder)
+    except ValueError as exc:  # ReadError is a ValueError.
+        raise HTTPException(400, f"Invalid order: {exc}") from exc
+    settings = load_user_settings(user["sub"])
+    cache.reorder_favorites(settings, update["kind"], update["order"])
+    save_user_settings(user["sub"], settings)
+    return {"status": "ok"}
 
 
 @app.post("/api/user-prefs")
@@ -3200,30 +3110,27 @@ async def settings_transcode(
     transcode_mode: Annotated[str, Form()],
     transcode_hw: Annotated[str, Form()],
     max_resolution: Annotated[cache.MaxResolution, Form()] = "1080p",
-    quality: Annotated[str, Form()] = "high",
+    quality: Annotated[cache.Quality, Form()] = "high",
     vod_transcode_cache_mins: Annotated[int, Form()] = 60,
     live_dvr_mins: Annotated[int, Form()] = 120,
     transcode_dir: Annotated[str, Form()] = "",
-    probe_live: Annotated[str | None, Form()] = None,
     probe_movies: Annotated[str | None, Form()] = None,
     probe_series: Annotated[str | None, Form()] = None,
     sr_model: Annotated[str, Form()] = "",
-    bars_live: Annotated[str, Form()] = "hide",
+    bars_live: Annotated[str, Form()] = "cut",
     bars_vod: Annotated[str, Form()] = "cut",
 ):
     del user
     settings = load_server_settings()
     settings["transcode_mode"] = transcode_mode
     # Validate sr_model against available models.
-    available_models = get_sr_models()
-    settings["sr_model"] = sr_model if sr_model in available_models else ""
+    settings["sr_model"] = sr_model if sr_model in commands.installed_sr_models() else ""
     settings["transcode_hw"] = cache.hw_accel(transcode_hw)
     settings["max_resolution"] = max_resolution
-    settings["quality"] = quality if quality in ("high", "medium", "low") else "high"
-    settings["vod_transcode_cache_mins"] = max(0, vod_transcode_cache_mins)
-    settings["live_dvr_mins"] = clamp_live_dvr_mins(live_dvr_mins)
+    settings["quality"] = quality
+    settings["vod_transcode_cache_mins"] = clamp_minutes(vod_transcode_cache_mins)
+    settings["live_dvr_mins"] = clamp_minutes(live_dvr_mins)
     settings["transcode_dir"] = transcode_dir  # Empty uses the system temp dir.
-    settings["probe_live"] = probe_live == "on"
     settings["probe_movies"] = probe_movies == "on"
     settings["probe_series"] = probe_series == "on"
     settings["bars_live"] = cache.bars_mode(bars_live)
@@ -3273,10 +3180,7 @@ async def get_probe_cache(
     del user
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     probes = await asyncio.to_thread(_labeled_url_probes)
-    stats = probe.get_series_probe_cache_stats()
-    xtream = get_first_xtream_client()
-    if xtream:
-        stats = await asyncio.to_thread(_enrich_probe_cache_stats, stats, xtream)
+    stats = await asyncio.to_thread(_enrich_probe_cache_stats, probe.get_series_probe_cache_stats())
     return {"probes": [probe for _, probe in probes], "series": stats}
 
 
@@ -3290,7 +3194,7 @@ async def clear_probe_cache(user: Annotated[TokenClaims, Depends(require_admin)]
 
 @app.post("/settings/probe-cache/clear/{series_id}")
 async def clear_series_probe_cache(
-    series_id: int,
+    series_id: str,
     user: Annotated[TokenClaims, Depends(require_admin)],
     episode_id: int | None = None,
 ):
@@ -3337,7 +3241,7 @@ class _UrlProbe(TypedDict):
 
 @app.post("/settings/probe-cache/clear-mru/{series_id}")
 async def clear_series_mru(
-    series_id: int,
+    series_id: str,
     user: Annotated[TokenClaims, Depends(require_admin)],
 ):
     """Clear only the MRU for a series, keeping episode cache intact."""
@@ -3377,17 +3281,11 @@ async def update_settings_api(
     if "transcode_hw" in update:
         settings["transcode_hw"] = cache.hw_accel(update["transcode_hw"])
     if "vod_transcode_cache_mins" in update:
-        settings["vod_transcode_cache_mins"] = update["vod_transcode_cache_mins"]
-    if "probe_live" in update:
-        settings["probe_live"] = update["probe_live"]
+        settings["vod_transcode_cache_mins"] = clamp_minutes(update["vod_transcode_cache_mins"])
     if "probe_movies" in update:
         settings["probe_movies"] = update["probe_movies"]
     if "probe_series" in update:
         settings["probe_series"] = update["probe_series"]
-    if "vod_order" in update:
-        settings["vod_order"] = update["vod_order"]
-    if "series_order" in update:
-        settings["series_order"] = update["series_order"]
     save_server_settings(settings)
     return {"status": "ok"}
 
@@ -3406,7 +3304,7 @@ async def save_watch_position_api(
     username = user["sub"]
     data = json_loads(await request.body())
     fields = data if isinstance(data, dict) else {}
-    url = _issued_url(text_field(fields, "ref"), username)
+    url = _issued(text_field(fields, "ref"), username).url
     position = _float_field(fields, "position")
     duration = _float_field(fields, "duration")
     if position >= 0:
@@ -3887,24 +3785,11 @@ def _rating_filter(rating: MutablePlainTree) -> str:
 Favorites = dict[str, dict[str, MutablePlainTree]]
 
 
-def _hidden_sources(username: str) -> set[str]:
-    """Sources not assigned to this user (admins see all)."""
-    return hidden_source_ids(username, auth.is_admin(username))
-
-
-def _unavailable_groups(username: str) -> set[str]:
-    """User's blocked groups, plus every group of sources not assigned to them."""
-    groups = set(auth.get_user_limits(username).get("unavailable_groups", []))
-    for source_id in _hidden_sources(username):
-        groups.update((f"source:{source_id}", f"movies:{source_id}", f"series:{source_id}"))
-    return groups
-
-
 # Returns dict with 'movies' and 'series' booleans. If no xtream sources exist, access
 # is granted (nothing to restrict).
 def _get_content_access(username: str) -> dict[str, bool]:
     """Check if user has access to movies/series from any source."""
-    unavailable_groups = _unavailable_groups(username)
+    unavailable_groups = auth.unavailable_groups(username)
 
     has_movies = False
     has_series = False
@@ -4027,7 +3912,7 @@ async def _series_versions(
     """Every listing of the series on show the user may see, newest first."""
     if shown is None:
         return []
-    unavailable = _unavailable_groups(username)
+    unavailable = auth.unavailable_groups(username)
     title = imdb.same_title(shown)
     listings = sorted(
         (
@@ -4042,15 +3927,14 @@ async def _series_versions(
     def details(listing: ProviderRecord) -> ProviderRecord:
         if listing is shown:
             return shown_data
-        source_id = text_field(listing, "source_id")
+        source_id, upstream = split_id(text_field(listing, "series_id"))
         client = get_xtream_client_by_source(source_id)
-        series_id = _int_value(listing.get("series_id"))
         if client is None:
             return {}
         try:
             return get_cached_info(
-                f"series_info_{source_id}_{series_id}",
-                lambda: client.get_series_info(series_id),
+                f"series_info_{source_id}_{upstream}",
+                lambda: client.get_series_info(upstream),
             )
         except (error.URLError, TimeoutError):
             # Its catalog entry still dates it.
@@ -4060,7 +3944,7 @@ async def _series_versions(
     detailed = await asyncio.gather(*(asyncio.to_thread(details, s) for s in listings))
     versions: list[Version] = []
     for listing, data in zip(listings, detailed, strict=True):
-        series_id = _int_value(listing.get("series_id"))
+        series_id = text_field(listing, "series_id")
         parts: list[str] = []
         if updated := _int_value(listing.get("last_modified")):
             parts.append(f"Updated {datetime.fromtimestamp(updated):%b %-d, %Y}")
@@ -4106,11 +3990,8 @@ def _api_settings(
         "transcode_mode",
         "transcode_hw",
         "vod_transcode_cache_mins",
-        "probe_live",
         "probe_movies",
         "probe_series",
-        "vod_order",
-        "series_order",
     ),
 ) -> dict[str, object]:
     """Select settings the API may expose."""
@@ -4234,7 +4115,6 @@ def _store_cached_live_data() -> bool:
         store = get_cache()
         store["live_categories"] = data["cats"]
         store["live_streams"] = data["streams"]
-        store["epg_urls"] = data["epg_urls"]
     return True
 
 
@@ -4392,24 +4272,17 @@ def _clean_episode(ep: ProviderRecord) -> None:
         ep["description"] = _first_present(info, "plot", "description")
 
 
-async def _with_vod_details(
-    movie: ProviderRecord,
-    source_id: str,
-    stream_id: int,
-) -> ProviderRecord:
+async def _with_vod_details(movie: ProviderRecord) -> ProviderRecord:
     """A copy of ``movie`` merged with its provider details, when they load."""
-    xtream = get_xtream_client_by_source(source_id) if source_id else None
-    if xtream is None:
-        xtream = get_first_xtream_client()
-    if xtream is None:
+    source_id, upstream = split_id(text_field(movie, "stream_id"))
+    client = get_xtream_client_by_source(source_id)
+    if client is None:
         return movie
-    client = xtream
-    cache_key = f"vod_info_{source_id}_{stream_id}" if source_id else f"vod_info_{stream_id}"
     try:
         vod_info = await asyncio.to_thread(
             get_cached_info,
-            cache_key,
-            lambda: client.get_vod_info(stream_id),
+            f"vod_info_{source_id}_{upstream}",
+            lambda: client.get_vod_info(upstream),
         )
     except (error.URLError, TimeoutError):
         return movie
@@ -4430,25 +4303,6 @@ async def _with_vod_details(
         "cover_big": _first_present(info, "cover_big", "movie_image"),
         "youtube_trailer": info.get("youtube_trailer", ""),
     }
-
-
-def _check_rate_limit(ip: str, *, window_secs: float = 300, max_attempts: int = 10) -> None:
-    """Check login rate limit. Raises HTTPException if exceeded."""
-    now = time.time()
-    attempts = _login_attempts.get(ip, [])
-    # Clean old attempts for this IP.
-    attempts = [t for t in attempts if now - t < window_secs]
-    if attempts:
-        _login_attempts[ip] = attempts
-    elif ip in _login_attempts:
-        del _login_attempts[ip]
-    # Periodically clean stale IPs (when dict is large)
-    if len(_login_attempts) > 1000:
-        stale = [k for k, v in _login_attempts.items() if not v or now - max(v) > window_secs]
-        for k in stale[:100]:
-            del _login_attempts[k]
-    if len(attempts) >= max_attempts:
-        raise HTTPException(429, "Too many login attempts, try again later")
 
 
 def _fetch_all_epg(epg_urls: list[tuple[str, int, str]]) -> int:
@@ -4498,6 +4352,18 @@ def _fetch_all_epg(epg_urls: list[tuple[str, int, str]]) -> int:
             )
     log.info("EPG fetch complete: %d programs total", total)
     return total
+
+
+# No source's listings are cleared first: fetch_epg replaces a schedule from the
+# fresh feed's start, so catch-up keeps earlier ones and a failed fetch loses none.
+def _refresh_source_epg(source: Source) -> None:
+    """Fetch one source's guide, on its schedule or from the settings page."""
+    url = guide_url(source)
+    if not url:
+        log.warning("No EPG URL for source: %s", source.name)
+        return
+    count = _fetch_all_epg([(url, source.epg_timeout, source.id)])
+    log.info("EPG refresh complete for %s: %d programs", source.name, count)
 
 
 def _prune_epg() -> None:
@@ -4552,13 +4418,12 @@ def _start_guide_background_load() -> None:
     def load():
         try:
             log.info("Loading guide data in background")
-            cats, streams, epg_urls = load_all_live_data()
+            cats, streams = load_all_live_data()
             with get_cache_lock():
                 get_cache()["live_categories"] = cats
                 get_cache()["live_streams"] = streams
-                get_cache()["epg_urls"] = epg_urls
             try:
-                _fetch_all_epg(epg_urls)
+                _fetch_all_epg(epg_urls())
             except Exception as e:
                 with get_cache_lock():
                     get_cache()["epg_error"] = str(e)
@@ -4588,15 +4453,13 @@ def _get_guide_streams(
     stream_allowed = _live_stream_filter(username)
     cat_order = {c: i for i, c in enumerate(ordered_cats)}
     user_settings = load_user_settings(username)
-    view_counts = (
-        load_live_view_counts(username) if user_settings.get("sort_live_by_views", True) else {}
-    )
+    view_counts = load_live_view_counts(username) if user_settings["sort_live_by_views"] else {}
 
     def stream_sort_key(s: ProviderRecord) -> int:
         return _guide_section_rank(s, cat_order, len(ordered_cats))
 
     def view_count(s: ProviderRecord) -> int:
-        return view_counts.get(playlists.stream_key(s), 0)
+        return view_counts.get(text_field(s, "stream_id"), 0)
 
     playlist_ids = [c for c in ordered_cats if playlists.is_playlist_id(c)]
     category_cats = selected_cats.difference(playlist_ids)
@@ -4622,12 +4485,12 @@ def _get_guide_streams(
         for position, s in enumerate(playlists.resolve(playlist, all_streams)):
             if not stream_allowed(s):
                 continue
-            key = playlists.stream_key(s)
+            key = text_field(s, "stream_id")
             memberships.setdefault(key, []).append(playlist_id)
             stream_by_key[key] = s
             placement.setdefault(key, (cat_order[playlist_id], position))
     for position, s in enumerate(streams):
-        key = playlists.stream_key(s)
+        key = text_field(s, "stream_id")
         rank = (stream_sort_key(s), position)
         stream_by_key.setdefault(key, s)
         if key not in placement or rank[0] < placement[key][0]:
@@ -4680,15 +4543,13 @@ def _guide_sections(streams: list[ProviderRecord], ordered_cats: list[str]) -> l
 
 def _live_allowed(s: ProviderRecord, unavailable_groups: set[str]) -> bool:
     """Whether a live stream or category dict passes the user's restrictions."""
-    if f"source:{s.get('source_id', '')}" in unavailable_groups:
-        return False
     cat_ids = list_field(s, "category_ids") or ([s["category_id"]] if "category_id" in s else [])
-    return not any(f"cat:{c}" in unavailable_groups for c in cat_ids)
+    return auth.live_allowed(text_field(s, "source_id"), map(str, cat_ids), unavailable_groups)
 
 
 def _live_stream_filter(username: str) -> Callable[[ProviderRecord], bool]:
     """Predicate for live streams the user may see (source and category restrictions)."""
-    unavailable_groups = _unavailable_groups(username)
+    unavailable_groups = auth.unavailable_groups(username)
 
     def stream_allowed(s: ProviderRecord) -> bool:
         return _live_allowed(s, unavailable_groups)
@@ -4735,22 +4596,21 @@ def _build_guide_rows(
         return []
 
     # Collect EPG IDs for batch query.
-    epg_ids = [text_field(s, "epg_channel_id") for s in slice_streams]
+    assigned = playlists.assigned_guide_ids(get_cache().get("live_streams", []))
+    epg_ids = [playlists.guide_id(s, assigned) for s in slice_streams]
     epg_ids_set = [e for e in epg_ids if e]
 
     # Batch fetch icons and programs.
     icons_map = epg.get_icons_batch(epg_ids_set) if epg_ids_set else {}
 
-    # Build preferred_sources for EPG matching.
-    preferred_sources = {
-        epg_id: text_field(s, "source_id")
-        for s, epg_id in zip(slice_streams, epg_ids, strict=False)
-        if epg_id and text_field(s, "source_id")
-    }
-    programs_map = (
-        epg.get_programs_batch(epg_ids_set, window_start, window_end, preferred_sources)
-        if epg_ids_set
-        else {}
+    programs_map = epg.get_programs_batch(
+        [
+            (epg_id, text_field(s, "source_id"))
+            for s, epg_id in zip(slice_streams, epg_ids, strict=True)
+            if epg_id
+        ],
+        window_start,
+        window_end,
     )
 
     # Build rows.
@@ -4774,7 +4634,7 @@ def _build_guide_rows(
         }
         row: GuideRow = {"channel": ch, "programs": [], "programs_mobile": [], "index": idx}
 
-        for p in programs_map.get(epg_id, []):
+        for p in programs_map.get((epg_id, text_field(s, "source_id")), []):
             # Ended programs still in the archive can be watched from the start.
             can_catch_up = p.stop <= now and catchup.can_play(s, p.start, now)
             p_start = max(p.start, window_start)
@@ -4876,12 +4736,10 @@ def _get_episode_desc(ep: ProviderRecord) -> str:
     return str(_first_present(ep, "description", "plot"))
 
 
-def _get_current_program(epg_id: str) -> CurrentProgram | None:
-    """Current EPG program for a channel, or None when the guide has no entry."""
-    if not epg_id:
-        return None
+def _get_current_program(stream: ProviderRecord) -> CurrentProgram | None:
+    """Current EPG program for a live stream, or None when the guide has no entry."""
     now = datetime.now(timezone.utc)
-    programs = epg.get_programs_in_range(epg_id, now, now + timedelta(minutes=1))
+    programs = _stream_programs(stream, now, now + timedelta(minutes=1))
     if not programs:
         return None
     program = programs[0]
@@ -4900,19 +4758,14 @@ def _find_live_stream(stream_id: str) -> ProviderRecord | None:
     )
 
 
-def _live_epg_id(stream: ProviderRecord) -> str:
-    """A stream's EPG id, falling back to one assigned to it in a shared playlist."""
-    epg_id = text_field(stream, "epg_channel_id")
-    if epg_id:
-        return epg_id
-    key = playlists.stream_key(stream)
-    streams = get_cache().get("live_streams", [])
-    for playlist in playlists.load():
-        for resolved in playlists.resolve(playlist, streams):
-            resolved_epg_id = text_field(resolved, "epg_channel_id")
-            if playlists.stream_key(resolved) == key and resolved_epg_id:
-                return resolved_epg_id
-    return ""
+def _stream_programs(stream: ProviderRecord, start: datetime, end: datetime) -> list[epg.Program]:
+    """A live stream's programs from ``start`` to ``end``, its own source's winning overlaps."""
+    assigned = playlists.assigned_guide_ids(get_cache().get("live_streams", []))
+    epg_id = playlists.guide_id(stream, assigned)
+    if not epg_id:
+        return []
+    guide = (epg_id, text_field(stream, "source_id"))
+    return epg.get_programs_batch([guide], start, end)[guide]
 
 
 def _get_live_player_info(stream_id: str) -> PlayerInfo:
@@ -4931,7 +4784,7 @@ def _get_live_player_info(stream_id: str) -> PlayerInfo:
     if direct_url:
         info = replace(info, url=direct_url, is_m3u=True)
     elif stream.get("source_type") == "xtream":
-        info = replace(info, url=live_stream_url(stream))
+        info = replace(info, url=xtream_live_url(stream))
 
     # Look up source settings.
     source_id = text_field(stream, "source_id")
@@ -4948,7 +4801,7 @@ def _get_live_player_info(stream_id: str) -> PlayerInfo:
             info = replace(info, deinterlace_fallback=source.get("deinterlace_fallback", True))
 
     # Look up current program from EPG.
-    program = _get_current_program(_live_epg_id(stream))
+    program = _get_current_program(stream)
     if program is not None:
         info = replace(
             info,
@@ -4962,15 +4815,7 @@ def _get_live_player_info(stream_id: str) -> PlayerInfo:
 
 def _find_archived_program(stream: ProviderRecord, start: datetime) -> epg.Program | None:
     """The EPG program airing at ``start`` on a stream's channel."""
-    epg_id = _live_epg_id(stream)
-    if not epg_id:
-        return None
-    programs = epg.get_programs_in_range(
-        epg_id,
-        start,
-        start + timedelta(seconds=1),
-        text_field(stream, "source_id"),
-    )
+    programs = _stream_programs(stream, start, start + timedelta(seconds=1))
     return next((p for p in programs if p.start <= start < p.stop), None)
 
 
@@ -4993,10 +4838,13 @@ def _get_catchup_player_info(stream_id: str, start_ts: float) -> PlayerInfo:
     begin = start.replace(second=0, microsecond=0)
     source_id = text_field(stream, "source_id")
     client = get_xtream_client_by_source(source_id)
-    tz = catchup.server_timezone(source_id, client.get_server_info) if client else timezone.utc
+    if client is None:
+        raise HTTPException(404, "This channel's source is no longer configured")
+    tz = catchup.server_timezone(source_id, client.get_server_info)
+    minutes = catchup.duration_minutes(begin, stop)
     return replace(
         info,
-        url=catchup.timeshift_url(stream, begin, catchup.duration_minutes(begin, stop), tz),
+        url=catchup.timeshift_url(client, stream, begin, minutes, tz),
         is_m3u=False,
         catchup_start=begin.timestamp(),
         catchup_seek=(start - begin).total_seconds(),
@@ -5009,30 +4857,27 @@ def _get_catchup_player_info(stream_id: str, start_ts: float) -> PlayerInfo:
 
 def _get_movie_player_info(stream_id: str) -> PlayerInfo:
     """Get player info for movie."""
-    # Find movie in cache to get its source_id.
     cached_movie = next(
-        (m for m in get_cache().get("vod_streams", []) if str(m.get("stream_id")) == stream_id),
+        (m for m in get_cache().get("vod_streams", []) if text_field(m, "stream_id") == stream_id),
         None,
     )
-
-    # Get client for the movie's source (fall back to first if not found)
-    source_id = "" if cached_movie is None else text_field(cached_movie, "source_id")
-    xtream = get_xtream_client_by_source(source_id) if source_id else None
-    if xtream is None:
-        xtream = get_first_xtream_client()
-    if xtream is None:
+    # A movie gone from the catalog still plays: its id names its source.
+    source_id, upstream = split_id(stream_id)
+    client = get_xtream_client_by_source(source_id)
+    if client is None:
         return PlayerInfo()
-    client = xtream
 
     ext = "" if cached_movie is None else text_field(cached_movie, "container_extension")
     info = PlayerInfo(
-        url=client.build_stream_url("movie", int(stream_id), ext or "mkv"),
+        url=client.build_stream_url("movie", upstream, ext or "mkv"),
         source_id=source_id,
     )
 
-    cache_key = f"vod_info_{source_id}_{stream_id}"
     try:
-        movie = get_cached_info(cache_key, lambda: client.get_vod_info(int(stream_id)))
+        movie = get_cached_info(
+            f"vod_info_{source_id}_{upstream}",
+            lambda: client.get_vod_info(upstream),
+        )
     except (error.URLError, TimeoutError):
         return info
     m = record_field(movie, "info")
@@ -5047,39 +4892,28 @@ def _get_movie_player_info(stream_id: str) -> PlayerInfo:
     return info
 
 
-def _get_series_player_info(stream_id: str, series_id: int) -> tuple[PlayerInfo, str | None]:
+def _get_series_player_info(stream_id: str, series_id: str) -> tuple[PlayerInfo, str | None]:
     """Get player info for series episode. Returns (info, next_episode_url)."""
-    # Find series in cache to get its source_id.
-    source_id = ""
-    cached_series: ProviderRecord | None = None
-    if series_id:
-        cached_series = next(
-            (s for s in get_cache().get("series", []) if str(s.get("series_id")) == str(series_id)),
-            None,
-        )
-        if cached_series is not None:
-            source_id = text_field(cached_series, "source_id")
-
-    # Get client for the series' source (fall back to first if not found)
-    xtream = get_xtream_client_by_source(source_id) if source_id else None
-    if xtream is None:
-        xtream = get_first_xtream_client()
-    if xtream is None:
+    cached_series = next(
+        (s for s in get_cache().get("series", []) if text_field(s, "series_id") == series_id),
+        None,
+    )
+    # An episode's own id is the provider's; its series' id names the source.
+    source_id, upstream = split_id(series_id)
+    client = get_xtream_client_by_source(source_id)
+    if client is None:
         return PlayerInfo(), None
-    client = xtream
 
     info = PlayerInfo(
-        url=client.build_stream_url("series", int(stream_id), "mkv"),
+        url=client.build_stream_url("series", stream_id, "mkv"),
         source_id=source_id,
     )
 
-    if not series_id:
-        return info, None
-    requested_series = series_id
-
-    cache_key = f"series_info_{source_id}_{series_id}"
     try:
-        series = get_cached_info(cache_key, lambda: client.get_series_info(requested_series))
+        series = get_cached_info(
+            f"series_info_{source_id}_{upstream}",
+            lambda: client.get_series_info(upstream),
+        )
     except (error.URLError, TimeoutError) as e:
         log.warning("Failed to fetch series info %s: %s", series_id, e)
         return info, None
@@ -5109,7 +4943,7 @@ def _get_series_player_info(stream_id: str, series_id: int) -> tuple[PlayerInfo,
             ext = text_field(ep, "container_extension") or "mkv"
             info = replace(
                 info,
-                url=client.build_stream_url("series", int(stream_id), ext),
+                url=client.build_stream_url("series", stream_id, ext),
                 program_title=f"S{season_num:02d}E{episode_num:02d} -- {title.strip()}",
                 program_desc=_get_episode_desc(ep),
             )
@@ -5124,14 +4958,13 @@ def _ensure_live_cache() -> list[ProviderRecord]:
     """Ensure live streams and EPG are loaded; return the live streams."""
     streams = get_cache().get("live_streams")
     if streams is None:
-        cats, streams, epg_urls = load_all_live_data()
+        cats, streams = load_all_live_data()
         with get_cache_lock():
             get_cache()["live_categories"] = cats
             get_cache()["live_streams"] = streams
-            get_cache()["epg_urls"] = epg_urls
     if not epg.has_programs():
         with contextlib.suppress(Exception):
-            load_all_epg(get_cache().get("epg_urls", []))
+            load_all_epg(epg_urls())
     return streams
 
 
@@ -5371,22 +5204,20 @@ def _fetch_logo(url: str, timeout: int = 3, *, max_size: int = 1024 * 1024) -> t
     return data, content_type
 
 
-def _enrich_probe_cache_stats(
-    stats: list[probe.SeriesProbeStats],
-    xtream: XtreamClient,
-) -> list[dict[str, object]]:
+def _enrich_probe_cache_stats(stats: list[probe.SeriesProbeStats]) -> list[dict[str, object]]:
     """Copy probe cache stats, adding series and episode names (blocking)."""
     enriched: list[dict[str, object]] = []
     for entry in stats:
         name = entry["name"]
         episodes: list[dict[str, object]] = [{**ep} for ep in entry["episodes"]]
         series: ProviderRecord = {}
-        if not name or episodes:
-            cache_key = f"series_info_{entry['series_id']}"
+        source_id, upstream = split_id(entry["series_id"])
+        xtream = get_xtream_client_by_source(source_id)
+        if xtream is not None and (not name or episodes):
             with contextlib.suppress(Exception):
                 series = get_cached_info(
-                    cache_key,
-                    functools.partial(xtream.get_series_info, entry["series_id"]),
+                    f"series_info_{source_id}_{upstream}",
+                    functools.partial(xtream.get_series_info, upstream),
                 )
         if series:
             info = record_field(series, "info")
@@ -5465,11 +5296,8 @@ class _ApiSettingsUpdate(TypedDict, total=False):
     transcode_mode: str
     transcode_hw: str
     vod_transcode_cache_mins: int
-    probe_live: bool
     probe_movies: bool
     probe_series: bool
-    vod_order: list[str]
-    series_order: list[str]
 
 
 class _UserPrefsUpdate(TypedDict, total=False):
@@ -5512,7 +5340,7 @@ def _stored_entry(entry: dict[str, MutablePlainTree]) -> MutablePlainTree:
 # shows no cover.
 def _page_favorites(settings: UserSettings) -> Favorites:
     """The viewer's favorites, with covers signed for ``/api/logo``."""
-    favorites = settings.get("favorites", {"series": {}, "movies": {}})
+    favorites = settings["favorites"]
     memory = get_cache()
     # Favorite kind -> (provider catalog, id field, cover field).
     catalogs: dict[str, tuple[list[ProviderRecord], str, str]] = {
@@ -5557,11 +5385,11 @@ def _catalog_records(
     store = get_cache()
     if catalog.group == "movies":
         cats, items = store.get("vod_categories", []), store.get("vod_streams", [])
-        wanted = settings.get("vod_filter", [])
+        wanted = settings["vod_filter"]
     else:
         cats, items = store.get("series_categories", []), store.get("series", [])
-        wanted = settings.get("series_filter", [])
-    unavailable = _unavailable_groups(username)
+        wanted = settings["series_filter"]
+    unavailable = auth.unavailable_groups(username)
     browsable = [i for i in items if _browsable(i, catalog.group, unavailable, wanted)]
     browsable = _one_per_title(browsable, per_category=True)
     return [c for c in cats if _browsable(c, catalog.group, unavailable, wanted)], browsable
@@ -5588,8 +5416,9 @@ def _one_per_title(
 def _listing_order(record: ProviderRecord) -> tuple[int, int]:
     """Orders a title's listings, preferred first; ties go to the lower, or newer, id."""
     if "series_id" in record:
-        return -_int_value(record.get("last_modified")), -_int_value(record.get("series_id"))
-    return _int_value(record.get("added")), _int_value(record.get("stream_id"))
+        upstream = _int_value(split_id(text_field(record, "series_id"))[1])
+        return -_int_value(record.get("last_modified")), -upstream
+    return _int_value(record.get("added")), _int_value(split_id(text_field(record, "stream_id"))[1])
 
 
 def _browsable(
@@ -5642,8 +5471,8 @@ def _sorted_by_ranking(
     return [records[i] for i in order]
 
 
-def _in_category(records: list[ProviderRecord], category: int) -> list[ProviderRecord]:
-    return [r for r in records if str(r.get("category_id")) == str(category)]
+def _in_category(records: list[ProviderRecord], category: str) -> list[ProviderRecord]:
+    return [r for r in records if text_field(r, "category_id") == category]
 
 
 # Only the first ``eager_rows`` carry their items.
@@ -5700,7 +5529,7 @@ def _sort_choice(sort: str | None) -> str | None:
 def _remember_sort(username: str, settings: UserSettings, sort: str | None) -> None:
     """Save ``sort`` as the user's choice, if it is one the pages offer and is new."""
     # The sorts the Movies, Series and Search pages offer.
-    if sort in {"alpha", "imdb", "year", "newest"} and settings.get("results_sort") != sort:
+    if sort in {"alpha", "imdb", "year", "newest"} and settings["results_sort"] != sort:
         settings["results_sort"] = sort
         save_user_settings(username, settings)
 
@@ -5709,7 +5538,7 @@ def _browse_page(
     request: Request,
     username: str,
     catalog: _Catalog,
-    category: int | None,
+    category: str | None,
     sort: str | None,
     *,
     row_size: int = 20,
@@ -5727,8 +5556,8 @@ def _browse_page(
         "categories": cats,
         "current_category": category,
         "current_sort": sort,
-        # Browse All opens with the user's last sort.
-        "remembered_sort": _sort_choice(user_settings.get("results_sort", "imdb")),
+        # Browse All opens with the user's last sort; before any, by IMDb rating.
+        "remembered_sort": _sort_choice(user_settings["results_sort"]) or "imdb",
         "favorites": _page_favorites(user_settings),
         "content_access": content_access,
         "cards_url": catalog.cards_url,
@@ -5750,7 +5579,7 @@ def _browse_cards(
     request: Request,
     username: str,
     catalog: _Catalog,
-    category: int,
+    category: str,
     sort: str | None,
     offset: int,
     limit: int,
@@ -5776,21 +5605,18 @@ def _favorite_cards(request: Request, username: str, catalog: _Catalog) -> HTMLR
     """The user's favorites as cards, in the saved order."""
     if not _get_content_access(username)[catalog.group]:
         raise HTTPException(403, f"Access to {catalog.group} is restricted")
-    saved = load_user_settings(username).get("favorites", {}).get(catalog.group, {})
-    server = load_server_settings()
-    if catalog.group == "movies":
-        records, saved_order = get_cache().get("vod_streams", []), server.get("vod_order", [])
-    else:
-        records, saved_order = get_cache().get("series", []), server.get("series_order", [])
+    saved = load_user_settings(username)["favorites"].get(catalog.group, {})
+    memory = get_cache()
+    movies = catalog.group == "movies"
+    records = memory.get("vod_streams", []) if movies else memory.get("series", [])
     listed = {
         text_field(r, catalog.id_field): r
         for r in records
         if text_field(r, catalog.id_field) in saved
     }
-    order = [i for i in saved_order if i in saved]
-    unavailable = _unavailable_groups(username)
+    unavailable = auth.unavailable_groups(username)
     items: list[ProviderRecord] = []
-    for fid in [*order, *(i for i in saved if i not in order)]:
+    for fid in saved:
         record = listed.get(fid)
         if record is None:
             # Gone from the catalog: its saved name, without its saved cover, which
@@ -5812,10 +5638,13 @@ def _favorite_cards(request: Request, username: str, catalog: _Catalog) -> HTMLR
 def _labeled_url_probes() -> list[tuple[str, _UrlProbe]]:
     """URL-keyed probes named by the movie or channel they belong to."""
     store = get_cache()
-    movies = {str(m.get("stream_id")): text_field(m, "name") for m in store.get("vod_streams", [])}
+    movies = {
+        text_field(m, "stream_id"): text_field(m, "name") for m in store.get("vod_streams", [])
+    }
     channels = store.get("live_streams", [])
     by_url = {text_field(c, "direct_url"): c for c in channels if c.get("direct_url") is not None}
-    by_id = {str(c.get("stream_id")): c for c in channels}
+    by_id = {text_field(c, "stream_id"): c for c in channels}
+    accounts = [s for s in get_sources() if s.type == "xtream"]
     labeled: list[tuple[str, _UrlProbe]] = []
     for stats in probe.get_url_probe_cache_stats():
         url = stats["url"]
@@ -5826,14 +5655,18 @@ def _labeled_url_probes() -> list[tuple[str, _UrlProbe]]:
         if (channel := by_url.get(url)) is not None:
             kind, stream_id, name = (
                 "live",
-                str(channel.get("stream_id")),
+                text_field(channel, "stream_id"),
                 text_field(channel, "name"),
             )
         elif len(parts) >= 5 and parts[-4] in ("movie", "live"):
             kind = "movie" if parts[-4] == "movie" else "live"
-            stream_id = stem
+            # Providers number alike; the account the URL names tells whose it is.
+            source = next((s for s in accounts if _is_xtream_source_url(url, s)), None)
+            stream_id = stem if source is None else tagged_id(source.id, stem)
             name = (
-                movies.get(stem, "") if kind == "movie" else text_field(by_id.get(stem, {}), "name")
+                movies.get(stream_id, "")
+                if kind == "movie"
+                else text_field(by_id.get(stream_id, {}), "name")
             )
         labeled.append(
             (
@@ -5859,6 +5692,11 @@ class _FavoriteUpdate(TypedDict):
     kind: Literal["movies", "series"]
     id: str
     entry: dict[str, MutablePlainTree] | None  # None removes the favorite.
+
+
+class _FavoriteOrder(TypedDict):
+    kind: Literal["movies", "series"]
+    order: list[str]
 
 
 def _version_label(movie: ProviderRecord) -> str:
@@ -5960,7 +5798,7 @@ def _imdb_url(found: imdb.Info | None) -> str:
 # the internet, that must not be the first stranger to visit.
 def _require_home(request: Request) -> None:
     """Refuse a fresh install's setup from outside the home network."""
-    if not auth.is_home_address(_client_address(request)):
+    if not auth.is_home_address(auth.client_address(request)):
         raise HTTPException(403, "Finish setting up neTV from your home network")
 
 
@@ -5994,12 +5832,12 @@ def _direct_path(ref: str, url: str) -> str:
     return f"/direct/{ref}/{live}stream{suffix if suffix in _MEDIA_SUFFIXES else ''}"
 
 
-def _issued_url(ref: str, username: str) -> str:
-    """The upstream URL of a ref the server issued to ``username``."""
+def _issued(ref: str, username: str) -> auth.StreamTarget:
+    """The stream a ref the server issued to ``username`` names: its URL and source."""
     target = auth.stream_ref_target(ref)
     if target is None or target.username != username:
         raise HTTPException(403, "This stream link is not valid. Reload the player page.")
-    return target.url
+    return target
 
 
 def _stream_ref(username: str, url: str, source_id: str) -> str:
@@ -6016,7 +5854,7 @@ def _stream_refs(username: str, streams: list[tuple[str, str]]) -> list[str]:
         key = (parse.urlparse(url).hostname or "", source_id)
         if key not in home:
             home[key] = proxy.home_stream(url, source_id)
-        refs.append(issuers[home[key]](url))
+        refs.append(issuers[home[key]](url, source_id))
     return refs
 
 
@@ -6043,7 +5881,7 @@ def _require_session_user(session_id: str, user: TokenClaims) -> None:
 # the owner's account must still exist and, if LAN-only, be home.
 def _require_owner_here(request: Request, owner: str) -> None:
     """Refuse playback files to a client the files' owner could not sign in from."""
-    if not auth.allowed_from(owner, _client_address(request)):
+    if not auth.allowed_from(owner, auth.client_address(request)):
         raise HTTPException(403, "This stream is not available from here")
 
 
@@ -6095,7 +5933,7 @@ async def _relay_direct(
         playlist = proxy.rewrite_playlist(
             text,
             upstream.url or target.url,
-            lambda entry: _direct_path(issue(entry), entry),
+            lambda entry: _direct_path(issue(entry, target.source_id), entry),
         )
     except ValueError as exc:
         raise HTTPException(502, "Upstream playlist is not usable") from exc
@@ -6127,7 +5965,7 @@ def _play_links() -> sqlite3.Connection:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS play_links ("
         "link TEXT PRIMARY KEY, kind TEXT NOT NULL, stream_id TEXT NOT NULL,"
-        " series_id INTEGER NOT NULL)",
+        " series_id TEXT NOT NULL)",
     )
     return conn
 
@@ -6169,6 +6007,11 @@ def _tuner_to_spare(url: str, source_id: str) -> bool:
         log.info("Tuner status unavailable for %s: %s", parts.hostname, error)
         return False
     return sum("VctNumber" not in tuner for tuner in tuners) >= 2
+
+
+def _hidden_sources(username: str) -> set[str]:
+    """Sources not assigned to this user (admins see all)."""
+    return hidden_source_ids(username, auth.is_admin(username))
 
 
 if __name__ == "__main__":

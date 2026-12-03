@@ -9,6 +9,7 @@ import pathlib
 import sqlite3
 import xml.etree.ElementTree as ET
 
+from netv import epg
 from netv.gateway_catalog import GatewayStream
 
 
@@ -37,21 +38,20 @@ def build_filtered_xmltv(
         xmltv: UTF-8 XMLTV document.
     """
     stream_channels: dict[str, dict[str, object]] = {}
+    # A channel shared by several streams is listed as the first of them plays it.
+    guides: dict[str, str] = {}
     for stream in streams:
         channel_id = str(stream.public.get("epg_channel_id") or "")
         if not channel_id:
             continue
-        channel = stream_channels.setdefault(
+        stream_channels.setdefault(
             channel_id,
             {
                 "name": stream.public.get("name") or channel_id,
                 "icon": stream.public.get("stream_icon") or "",
-                "source_ids": set(),
             },
         )
-        source_ids = channel["source_ids"]
-        if isinstance(source_ids, set):
-            source_ids.add(stream.source_id)
+        guides.setdefault(channel_id, stream.source_id)
 
     root = ET.Element("tv", {"generator-info-name": "neTV"})
     if not stream_channels:
@@ -69,14 +69,10 @@ def build_filtered_xmltv(
     except sqlite3.Error as exc:
         raise EpgUnavailableError("EPG database is not available") from exc
 
-    channel_ids = list(stream_channels)
     current = now or datetime.now(timezone.utc)
-    start_timestamp = (current - timedelta(hours=history_hours)).timestamp()
-    stop_timestamp = (current + timedelta(days=guide_days)).timestamp()
-    programs: list[sqlite3.Row] = []
     try:
         connection.execute("PRAGMA query_only=ON")
-        for chunk in _chunks(channel_ids):
+        for chunk in _chunks(list(stream_channels)):
             placeholders = ",".join("?" for _ in chunk)
             channel_rows = connection.execute(
                 f"""
@@ -91,20 +87,12 @@ def build_filtered_xmltv(
                 stream_channels[row["id"]]["name"] = row["name"] or row["id"]
                 if row["url"]:
                     stream_channels[row["id"]]["icon"] = row["url"]
-
-            programs.extend(
-                connection.execute(
-                    f"""
-                    SELECT channel_id, title, start_ts, stop_ts, desc, source_id
-                    FROM programs
-                    WHERE channel_id IN ({placeholders})
-                      AND stop_ts > ?
-                      AND start_ts < ?
-                    ORDER BY channel_id, start_ts
-                    """,
-                    [*chunk, start_timestamp, stop_timestamp],
-                ).fetchall(),
-            )
+        programs = epg.get_programs_batch(
+            guides.items(),
+            current - timedelta(hours=history_hours),
+            current + timedelta(days=guide_days),
+            conn=connection,
+        )
     except sqlite3.Error as exc:
         raise EpgUnavailableError("EPG database schema is not ready") from exc
     finally:
@@ -117,53 +105,20 @@ def build_filtered_xmltv(
         if icon:
             ET.SubElement(channel_element, "icon", {"src": icon})
 
-    selected_programs: dict[str, list[sqlite3.Row]] = {}
-    for row in programs:
-        channel = stream_channels.get(row["channel_id"])
-        if channel is None:
-            continue
-        preferred_sources = channel["source_ids"]
-        channel_programs = selected_programs.setdefault(row["channel_id"], [])
-        overlap_index = next(
-            (
-                index
-                for index, existing in enumerate(channel_programs)
-                if row["start_ts"] < existing["stop_ts"] and row["stop_ts"] > existing["start_ts"]
-            ),
-            None,
-        )
-        if overlap_index is not None:
-            overlapping = [
-                existing
-                for existing in channel_programs
-                if row["start_ts"] < existing["stop_ts"] and row["stop_ts"] > existing["start_ts"]
-            ]
-            if (
-                isinstance(preferred_sources, set)
-                and row["source_id"] in preferred_sources
-                and not any(existing["source_id"] in preferred_sources for existing in overlapping)
-            ):
-                channel_programs[:] = [
-                    existing for existing in channel_programs if existing not in overlapping
-                ]
-                channel_programs.append(row)
-            continue
-        channel_programs.append(row)
-
-    for channel_programs in selected_programs.values():
-        for row in sorted(channel_programs, key=lambda program: program["start_ts"]):
+    for channel_programs in programs.values():
+        for program in channel_programs:
             programme = ET.SubElement(
                 root,
                 "programme",
                 {
-                    "start": _xmltv_time(row["start_ts"]),
-                    "stop": _xmltv_time(row["stop_ts"]),
-                    "channel": _xml_text(row["channel_id"]),
+                    "start": _xmltv_time(program.start),
+                    "stop": _xmltv_time(program.stop),
+                    "channel": _xml_text(program.channel_id),
                 },
             )
-            ET.SubElement(programme, "title").text = _xml_text(row["title"] or "Unknown")
-            if row["desc"]:
-                ET.SubElement(programme, "desc").text = _xml_text(row["desc"])
+            ET.SubElement(programme, "title").text = _xml_text(program.title or "Unknown")
+            if program.desc:
+                ET.SubElement(programme, "desc").text = _xml_text(program.desc)
 
     return _xml_bytes(root)
 
@@ -181,8 +136,8 @@ def _xml_text(value: object) -> str:
     return "".join(char for char in text if char in ("\t", "\n", "\r") or ord(char) >= 0x20)
 
 
-def _xmltv_time(timestamp: float) -> str:
-    return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y%m%d%H%M%S +0000")
+def _xmltv_time(instant: datetime) -> str:
+    return instant.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S +0000")
 
 
 def _chunks(values: list[str], *, chunk_size: int = 400) -> list[list[str]]:

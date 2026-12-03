@@ -245,7 +245,7 @@ assuming provider-side adaptation is available. A media playlist with only
 connection slot is free: even a playlist request can count as a stream on
 single-connection accounts. The fast-start path does not implement provider-side
 adaptive bitrate switching. Its ingest already avoids a separate `ffprobe`
-connection regardless of the `probe_live` setting.
+connection: it probes the relay's first keyframe.
 
 To check on a device, run the updated Apple app against your neTV server, or
 reload the web player after restarting the updated backend. Play a transcoded live

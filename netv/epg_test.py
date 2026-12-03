@@ -131,7 +131,7 @@ class TestPrograms:
         count = epg.get_program_count()
         assert count == 2
 
-    def test_get_programs_in_range(self, epg_db: None):
+    def test_get_programs_batch_in_range(self, epg_db: None):
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         programs = [
             (
@@ -163,19 +163,12 @@ class TestPrograms:
         epg.commit()
 
         # Query for middle hour.
-        result = epg.get_programs_in_range(
-            "ch1",
+        result = epg.get_programs_batch(
+            [("ch1", "src1")],
             now + timedelta(minutes=30),
             now + timedelta(hours=1, minutes=30),
         )
-        assert len(result) == 2
-        assert result[0].title == "Show 1"
-        assert result[1].title == "Show 2"
-
-    def test_get_programs_in_range_empty(self, epg_db: None):
-        now = datetime.now(timezone.utc)
-        result = epg.get_programs_in_range("ch1", now, now + timedelta(hours=1))
-        assert result == []
+        assert [p.title for p in result[("ch1", "src1")]] == ["Show 1", "Show 2"]
 
     def test_get_programs_batch(self, epg_db: None):
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
@@ -187,15 +180,15 @@ class TestPrograms:
         epg.commit()
 
         result = epg.get_programs_batch(
-            ["ch1", "ch2", "ch3"],
+            [("ch1", "src1"), ("ch2", "src1"), ("ch3", "src1")],
             now,
             now + timedelta(hours=1),
         )
-        assert len(result["ch1"]) == 1
-        assert len(result["ch2"]) == 1
-        assert len(result["ch3"]) == 0
-        assert result["ch1"][0].title == "Show A"
-        assert result["ch2"][0].title == "Show B"
+        assert {guide: [p.title for p in found] for guide, found in result.items()} == {
+            ("ch1", "src1"): ["Show A"],
+            ("ch2", "src1"): ["Show B"],
+            ("ch3", "src1"): [],
+        }
 
     def test_get_programs_batch_empty_channels(self, epg_db: None):
         result = epg.get_programs_batch([], datetime.now(timezone.utc), datetime.now(timezone.utc))
@@ -407,7 +400,7 @@ class TestPrune:
 class TestPreferredSource:
     """Tests for preferred source deduplication."""
 
-    def test_prefer_source_in_range(self, epg_db: None):
+    def test_each_stream_on_a_shared_channel_sees_its_own_source(self, epg_db: None):
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         # Two overlapping programs from different sources.
         epg.insert_programs(
@@ -432,25 +425,14 @@ class TestPreferredSource:
         )
         epg.commit()
 
-        # Prefer src2.
-        result = epg.get_programs_in_range(
-            "ch1",
+        result = epg.get_programs_batch(
+            [("ch1", "src1"), ("ch1", "src2")],
             now,
             now + timedelta(hours=1),
-            preferred_source_id="src2",
         )
-        assert len(result) == 1
-        assert result[0].title == "From Src2"
 
-        # Prefer src1.
-        result = epg.get_programs_in_range(
-            "ch1",
-            now,
-            now + timedelta(hours=1),
-            preferred_source_id="src1",
-        )
-        assert len(result) == 1
-        assert result[0].title == "From Src1"
+        assert [p.title for p in result[("ch1", "src1")]] == ["From Src1"]
+        assert [p.title for p in result[("ch1", "src2")]] == ["From Src2"]
 
 
 class TestProgram:
@@ -481,7 +463,7 @@ class TestProgram:
 class TestBatchPreferredSources:
     """Tests for get_programs_batch deduplication."""
 
-    def test_batch_dedupes_only_channels_with_preference(self, epg_db: None):
+    def test_batch_prefers_each_guide_s_source(self, epg_db: None):
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         hour = (now + timedelta(hours=1)).timestamp()
         later = (now + timedelta(hours=2)).timestamp()
@@ -498,16 +480,16 @@ class TestBatchPreferredSources:
         epg.commit()
 
         result = epg.get_programs_batch(
-            ["ch1", "ch2", "ch3", "ch4"],
+            [("ch1", "src2"), ("ch2", "src3"), ("ch3", "src2"), ("ch4", "src1")],
             now,
             now + timedelta(hours=2),
-            preferred_sources={"ch1": "src2", "ch3": "src2", "ch4": "src1"},
         )
 
-        assert [p.title for p in result["ch1"]] == ["Src2 Show", "Src1 Later"]
-        assert sorted(p.title for p in result["ch2"]) == ["A", "B"]
-        assert [p.title for p in result["ch3"]] == ["Only"]
-        assert result["ch4"] == []
+        assert [p.title for p in result[("ch1", "src2")]] == ["Src2 Show", "Src1 Later"]
+        # Without a listing from the guide's own source, the first of the overlap wins.
+        assert [p.title for p in result[("ch2", "src3")]] == ["A"]
+        assert [p.title for p in result[("ch3", "src2")]] == ["Only"]
+        assert result[("ch4", "src1")] == []
 
     def test_batch_keeps_existing_when_preferred_comes_first(self, epg_db: None):
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
@@ -519,21 +501,30 @@ class TestBatchPreferredSources:
             ],
         )
         epg.commit()
-        result = epg.get_programs_batch(
-            ["ch1"],
-            now,
-            now + timedelta(hours=1),
-            preferred_sources={"ch1": "src1"},
-        )
-        assert [p.title for p in result["ch1"]] == ["Pref"]
+        result = epg.get_programs_batch([("ch1", "src1")], now, now + timedelta(hours=1))
+        assert [p.title for p in result[("ch1", "src1")]] == ["Pref"]
 
-    def test_dedupe_without_preference_is_identity(self):
-        now = datetime.now(timezone.utc)
-        programs = [
-            Program(channel_id="c", title="a", start=now, stop=now + timedelta(hours=1)),
-            Program(channel_id="c", title="b", start=now, stop=now + timedelta(hours=1)),
-        ]
-        assert epg._dedupe_programs(programs, "") is programs
+    def test_preferred_program_replaces_every_overlap(self, epg_db: None):
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        half = now + timedelta(minutes=30)
+        hour = now + timedelta(hours=1)
+        epg.insert_programs(
+            [
+                ("ch1", "Part One", now.timestamp(), half.timestamp(), "", "feed"),
+                ("ch1", "Part Two", half.timestamp(), hour.timestamp(), "", "feed"),
+                (
+                    "ch1",
+                    "Full",
+                    (now + timedelta(minutes=15)).timestamp(),
+                    (hour + timedelta(minutes=15)).timestamp(),
+                    "",
+                    "src1",
+                ),
+            ],
+        )
+        epg.commit()
+        result = epg.get_programs_batch([("ch1", "src1")], now, hour)
+        assert [p.title for p in result[("ch1", "src1")]] == ["Full"]
 
     def test_batch_chunks_channel_ids(self, epg_db: None):
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
@@ -541,9 +532,10 @@ class TestBatchPreferredSources:
         epg.insert_programs([(f"ch{i}", f"S{i}", now.timestamp(), hour, "", "s") for i in range(5)])
         epg.insert_icon("ch4", "http://i/4.png")
         epg.commit()
-        ids = [f"ch{i}" for i in range(5)]
-        result = epg.get_programs_batch(ids, now, now + timedelta(hours=1), chunk_size=2)
-        assert [result[i][0].title for i in ids] == [f"S{i}" for i in range(5)]
+        guides = [(f"ch{i}", "s") for i in range(5)]
+        result = epg.get_programs_batch(guides, now, now + timedelta(hours=1), chunk_size=2)
+        assert [result[g][0].title for g in guides] == [f"S{i}" for i in range(5)]
+        ids = [channel_id for channel_id, _ in guides]
         assert epg.get_icons_batch(ids, chunk_size=2) == {"ch4": "http://i/4.png"}
 
 
@@ -755,7 +747,9 @@ class TestFetchEpg:
         assert names == {"ch1": "Channel One", "ch2": "ch2", "ch3": "ch3"}
         assert epg.get_icons_batch(["ch1", "ch2", "ch3"]) == {"ch1": "http://i/1.png"}
         start = datetime(2024, 11, 30, 12, tzinfo=timezone.utc)
-        progs = epg.get_programs_in_range("ch1", start, start + timedelta(hours=2))
+        progs = epg.get_programs_batch([("ch1", "src1")], start, start + timedelta(hours=2))[
+            ("ch1", "src1")
+        ]
         assert [(p.title, p.desc, p.source_id) for p in progs] == [
             ("News", "Daily news", "src1"),
             ("Unknown", "", "src1"),

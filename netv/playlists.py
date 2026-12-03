@@ -76,11 +76,6 @@ def is_playlist_id(category_id: object) -> bool:
     return str(category_id).startswith(PREFIX)
 
 
-def stream_key(stream: Mapping[str, MutablePlainTree]) -> str:
-    """Stream ids are only unique within a source, so qualify them."""
-    return f"{text_field(stream, 'source_id')}:{text_field(stream, 'stream_id')}"
-
-
 def load() -> list[Playlist]:
     try:
         raw = read_json_object(_path()).get("playlists", [])
@@ -172,13 +167,14 @@ _index_lock = threading.Lock()
 _index: (
     tuple[
         list[ProviderRecord],
-        dict[tuple[str, str], ProviderRecord],
         dict[str, ProviderRecord],
         dict[tuple[str, str], ProviderRecord],
         dict[tuple[str, str], ProviderRecord],
     ]
     | None
 ) = None
+_assigned_lock = threading.Lock()
+_assigned: tuple[list[ProviderRecord], tuple[str, int, int, int], dict[str, str]] | None = None
 
 
 def resolve_channel(
@@ -189,7 +185,7 @@ def resolve_channel(
 
     Stream IDs can change (or be reused) when a provider refreshes, so an id
     match must agree on the name; otherwise try the name, then the EPG id, within
-    the same source, and only then the bare id match.
+    the same source, and only then the id match alone.
 
     Args:
         entry: Saved playlist channel metadata.
@@ -198,11 +194,10 @@ def resolve_channel(
     Returns:
         stream: Best matching stream, or None.
     """
-    by_id, by_bare_id, by_name, by_epg = _stream_index(streams)
+    by_id, by_name, by_epg = _stream_index(streams)
     source = entry.get("source_id", "")
     name = entry.get("name", "")
-    stream_id = entry.get("stream_id", "")
-    stream = by_id.get((source, stream_id)) if source else by_bare_id.get(stream_id)
+    stream = by_id.get(entry.get("stream_id", ""))
     if stream is not None and (not name or stream.get("name") == name):
         return stream
     if name and (source, name) in by_name:
@@ -221,12 +216,10 @@ def with_entry_epg(entry: PlaylistChannel, stream: ProviderRecord) -> ProviderRe
         stream: Resolved provider stream.
 
     Returns:
-        stream: Stream metadata with any curated guide identity applied.
+        stream: Stream metadata with any curated guide identity applied, so
+            ``guide_id(stream, assigned)`` names it as it is shown in ``entry``.
     """
-    epg_id = entry.get("epg_channel_id", "")
-    if epg_id:
-        return {**stream, "epg_channel_id": epg_id}
-    return stream
+    return {**stream, "epg_channel_id": guide_id(stream, {}, entry)}
 
 
 def resolve(playlist: Playlist, streams: list[ProviderRecord]) -> list[ProviderRecord]:
@@ -245,12 +238,68 @@ def resolve(playlist: Playlist, streams: list[ProviderRecord]) -> list[ProviderR
         stream = resolve_channel(entry, streams)
         if stream is None:
             continue
-        key = stream_key(stream)
+        key = text_field(stream, "stream_id")
         if key in seen:
             continue
         seen.add(key)
         resolved.append(with_entry_epg(entry, stream))
     return resolved
+
+
+def guide_id(
+    stream: Mapping[str, MutablePlainTree],
+    assigned: Mapping[str, str],
+    entry: PlaylistChannel | None = None,
+) -> str:
+    """A stream's XMLTV id, wherever it is shown.
+
+    Shown as a playlist entry, the entry's assignment wins; then the stream's own
+    id; then the first assignment any playlist gives it.
+
+    Args:
+        stream: Provider stream.
+        assigned: ``assigned_guide_ids`` of the current streams.
+        entry: Playlist entry the stream is shown as, if any.
+
+    Returns:
+        epg_id: Guide id, or "" when the stream has none.
+    """
+    entry_id = entry.get("epg_channel_id", "") if entry is not None else ""
+    own = text_field(stream, "epg_channel_id")
+    return entry_id or own or assigned.get(text_field(stream, "stream_id"), "")
+
+
+# Every guide page and player lookup asks; parsing the playlists each time cost 42 ms
+# for 1,000 entries, so the map is kept until the stream list or the file changes.
+def assigned_guide_ids(streams: list[ProviderRecord]) -> Mapping[str, str]:
+    """The guide id each stream's first playlist assignment gives it.
+
+    Args:
+        streams: Current provider streams.
+
+    Returns:
+        assigned: Guide ids by stream id; streams no entry assigns one are absent.
+    """
+    global _assigned
+    path = _path()
+    try:
+        stat = path.stat()
+        version = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    except FileNotFoundError:
+        version = (str(path), 0, 0, 0)
+    with _assigned_lock:
+        if _assigned is not None and _assigned[0] is streams and _assigned[1] == version:
+            return _assigned[2]
+    assigned: dict[str, str] = {}
+    for playlist in load():
+        for entry in playlist.get("channels", []):
+            epg_id = entry.get("epg_channel_id", "")
+            stream = resolve_channel(entry, streams) if epg_id else None
+            if stream is not None:
+                assigned.setdefault(text_field(stream, "stream_id"), epg_id)
+    with _assigned_lock:
+        _assigned = (streams, version, assigned)
+    return assigned
 
 
 # =============================================================================
@@ -468,31 +517,27 @@ def _clean_channels(
 def _stream_index(
     streams: list[ProviderRecord],
 ) -> tuple[
-    dict[tuple[str, str], ProviderRecord],
     dict[str, ProviderRecord],
     dict[tuple[str, str], ProviderRecord],
     dict[tuple[str, str], ProviderRecord],
 ]:
-    """Index streams by (source, id), bare id, (source, name) and (source, epg id)."""
+    """Index streams by id, (source, name) and (source, epg id)."""
     global _index
     with _index_lock:
         if _index is not None and _index[0] is streams:
-            return _index[1], _index[2], _index[3], _index[4]
-        by_id: dict[tuple[str, str], ProviderRecord] = {}
-        by_bare_id: dict[str, ProviderRecord] = {}
+            return _index[1], _index[2], _index[3]
+        by_id: dict[str, ProviderRecord] = {}
         by_name: dict[tuple[str, str], ProviderRecord] = {}
         by_epg: dict[tuple[str, str], ProviderRecord] = {}
         for s in streams:
             source = text_field(s, "source_id")
-            stream_id = text_field(s, "stream_id")
-            by_id.setdefault((source, stream_id), s)
-            by_bare_id.setdefault(stream_id, s)
+            by_id.setdefault(text_field(s, "stream_id"), s)
             by_name.setdefault((source, text_field(s, "name")), s)
             epg_id = text_field(s, "epg_channel_id")
             if epg_id:
                 by_epg.setdefault((source, epg_id), s)
-        _index = (streams, by_id, by_bare_id, by_name, by_epg)
-        return by_id, by_bare_id, by_name, by_epg
+        _index = (streams, by_id, by_name, by_epg)
+        return by_id, by_name, by_epg
 
 
 def _is_separator(name: str) -> bool:

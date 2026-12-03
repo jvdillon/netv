@@ -59,6 +59,12 @@ def _failing_fetch() -> ProviderRecord:
     raise RuntimeError("boom")
 
 
+def _write_live_views(username: str, counts: dict[str, int]) -> None:
+    path = cache.USERS_DIR / username / "live_views.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"counts": counts}))
+
+
 @pytest.fixture
 def run(monkeypatch: pytest.MonkeyPatch) -> testing.FakeRun:
     run = testing.FakeRun()
@@ -160,7 +166,6 @@ class TestMemoryCache:
                 "vod_streams": [],
                 "series_categories": [],
                 "series": [],
-                "epg_urls": [],
                 "epg_error": "x",
                 "epg": None,
             },
@@ -239,25 +244,30 @@ class TestSettings:
         )
         assert settings["probe_movies"] is True
         assert settings["live_dvr_mins"] == 120
-        # Live bars hide in the player; a movie's are cut from its pixels.
-        assert (settings["bars_live"], settings["bars_vod"]) == ("hide", "cut")
+        # Bars are cut from the pixels, for every client.
+        assert (settings["bars_live"], settings["bars_vod"]) == ("cut", "cut")
+        assert (settings["max_resolution"], settings["quality"]) == ("1080p", "high")
+
+    def test_an_empty_quality_is_unset(self):
+        cache.SERVER_SETTINGS_FILE.write_text(json.dumps({"quality": ""}))
+        assert cache.load_server_settings()["quality"] == "high"
 
     @pytest.mark.parametrize(
         ("value", "mode"),
-        # An unknown choice removes the bars.
-        [("show", "show"), ("hide", "hide"), ("cut", "cut"), ("evil", "cut")],
+        # An unknown choice removes the bars; so does the player-side "hide" of old.
+        [("show", "show"), ("cut", "cut"), ("hide", "cut"), ("evil", "cut")],
     )
-    def test_a_bars_choice_is_one_of_the_three(self, value: str, mode: str):
+    def test_a_bars_choice_is_show_or_cut(self, value: str, mode: str):
         assert cache.bars_mode(value) == mode
 
     def test_save_and_load_settings(self):
         settings = cache.load_server_settings()
         settings["sources"] = [_source("s1")]
-        settings["probe_live"] = False
+        settings["probe_movies"] = False
         cache.save_server_settings(settings)
         loaded = cache.load_server_settings()
         assert loaded["sources"] == [_source("s1")]
-        assert loaded["probe_live"] is False
+        assert loaded["probe_movies"] is False
 
     def test_save_keeps_unknown_keys_and_removes_dropped_owned_ones(self):
         _write_settings({"future": {"nested": [1]}, "sr_model": "old"})
@@ -265,12 +275,12 @@ class TestSettings:
         assert "sr_model" in settings
         assert settings["sr_model"] == "old"
         del settings["sr_model"]
-        settings["probe_live"] = False
+        settings["probe_movies"] = False
         cache.save_server_settings(settings)
         saved = json.loads(cache.SERVER_SETTINGS_FILE.read_text())
         assert saved["future"] == {"nested": [1]}
         assert "sr_model" not in saved
-        assert saved["probe_live"] is False
+        assert saved["probe_movies"] is False
 
     def test_save_keeps_unknown_source_fields_across_reorder_and_deletion(self):
         _write_settings(
@@ -313,6 +323,13 @@ class TestUserSettings:
         assert settings["captions_enabled"] is True
         assert settings["watch_history"] == {}
         assert settings["sort_live_by_views"] is True
+        # The track the file marks default, and no sort chosen yet.
+        assert settings["audio_lang"] == ""
+        assert settings["results_sort"] == ""
+        assert settings["vod_filter"] == settings["series_filter"] == []
+        assert settings["virtual_scroll"] is True
+        assert settings["guide_selected_cats"] is None
+        assert settings["search_filters"] is None
 
     def test_save_and_load_user_settings(self):
         settings = cache.load_user_settings("testuser")
@@ -364,10 +381,19 @@ class TestUserSettings:
         entry = cache.get_watch_position("user1", "http://video.url")
         assert entry is None  # Should be reset.
 
-    def test_live_views_are_counted_by_source_and_stream(self):
-        assert cache.record_live_view("user1", "source-a", 7) == 1
-        assert cache.record_live_view("user1", "source-a", 7) == 2
-        assert cache.record_live_view("user1", "source-b", 7) == 1
+    def test_reorder_favorites_puts_omitted_ones_after_in_their_order(self):
+        settings = cache.load_user_settings("user1")
+        settings["favorites"]["movies"] = {"a:1": "One", "a:2": "Two", "a:3": "Three"}
+        cache.reorder_favorites(settings, "movies", ["a:3", "gone", "a:1"])
+        assert list(settings["favorites"]["movies"]) == ["a:3", "a:1", "a:2"]
+        cache.reorder_favorites(settings, "series", ["a:9"])
+        assert settings["favorites"]["series"] == {}
+
+    def test_live_views_are_counted_by_stream(self):
+        # A stream's id names its source, so two providers' channel 7 count apart.
+        assert cache.record_live_view("user1", "source-a:7") == 1
+        assert cache.record_live_view("user1", "source-a:7") == 2
+        assert cache.record_live_view("user1", "source-b:7") == 1
 
         assert cache.load_live_view_counts("user1") == {
             "source-a:7": 2,
@@ -375,18 +401,21 @@ class TestUserSettings:
         }
 
     def test_positional_view_counts_move_to_stable_ids_once(self):
-        # Views already counted under a stable id add to the moved ones.
-        for stream_id in ("ota:v2.1", "ota_1", "ota_1", "ota_2", "ota_9", "ota_1x"):
-            cache.record_live_view("user1", "ota", stream_id)
-        cache.record_live_view("user1", "iptv", "iptv_1")
-        cache.record_live_view("user2", "ota", "ota_2")
-        cache.record_live_view("user3", "ota", "ota:v2.1")
+        # Positional ids were counted as ``<source>:<source>_<n>``.
+        _write_live_views(
+            "user1",
+            {"ota:v2.1": 1, "ota:ota_1": 2, "ota:ota_2": 1, "ota:ota_9": 1, "ota:ota_1x": 1},
+        )
+        cache.record_live_view("user1", "iptv:iptv_1")
+        _write_live_views("user2", {"ota:ota_2": 1})
         untouched = cache.USERS_DIR / "user3" / "live_views.json"
-        untouched.write_text(json.dumps({"counts": {"ota:ota:v2.1": 1}}, indent=4))
+        untouched.parent.mkdir(parents=True)
+        untouched.write_text(json.dumps({"counts": {"ota:v2.1": 1}}, indent=4))
         expected = {
-            "user1": {"ota:ota:v2.1": 3, "ota:ota:v9.1": 1, "ota:ota_1x": 1, "iptv:iptv_1": 1},
-            "user2": {"ota:ota:v9.1": 1},
-            "user3": {"ota:ota:v2.1": 1},
+            # Views already counted under a stable id add to the moved ones.
+            "user1": {"ota:v2.1": 3, "ota:v9.1": 1, "ota:ota_1x": 1, "iptv:iptv_1": 1},
+            "user2": {"ota:v9.1": 1},
+            "user3": {"ota:v2.1": 1},
         }
         cache.adopt_stable_live_ids("ota", ["ota:v2.1", "ota:v9.1"])
         assert {u: cache.load_live_view_counts(u) for u in expected} == expected

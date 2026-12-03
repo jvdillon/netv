@@ -479,7 +479,7 @@ def _ensure_playlist(recording_id: str) -> bool:
         pass
     segments = [
         (seg.name, seconds)
-        for seg in sorted(directory.glob(f"{commands.SEG_PREFIX}*.ts"))
+        for seg in sorted(directory.glob(commands.vod_segment("*")))
         if (seconds := probe.segment_duration(str(seg))) > 0
     ]
     if not segments:

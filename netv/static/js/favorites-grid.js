@@ -1,6 +1,6 @@
 // Browse rows and the Favorites grid of the Movies and Series pages.
 // Requires: window.FAVORITES_CONFIG = { type: 'movies'|'series', favorites, cardClass,
-//   baseUrl, favoritesUrl, orderKey, isBrowseView }. Cards and their stars: cards.js.
+//   baseUrl, favoritesUrl, isBrowseView }. Cards and their stars: cards.js.
 
 (() => {
   const cfg = window.FAVORITES_CONFIG;
@@ -96,14 +96,12 @@
   if (!cfg.isBrowseView) {
     async function saveOrder(order) {
       try {
-        const resp = await fetch("/api/settings");
-        const settings = await resp.json();
-        settings[cfg.orderKey] = order;
-        await fetch("/api/settings", {
+        const resp = await fetch("/api/favorites/order", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(settings),
+          body: JSON.stringify({ kind: cfg.type, order }),
         });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       } catch (e) {
         console.error("Failed to save order:", e);
       }

@@ -52,6 +52,9 @@ def _serve(web: testing.FakeWeb, url: str, body: object) -> None:
     web.routes[url] = lambda: testing.FakeResponse(payload)
 
 
+_COPIED_CREDENTIALS = {"source_url", "source_username", "source_password"}
+
+
 def _write_cache(name: str, data: object, timestamp: float) -> None:
     (cache.CACHE_DIR / f"{name}.json").write_text(
         json.dumps({"data": data, "timestamp": timestamp}),
@@ -66,18 +69,12 @@ _PLAYLIST = '#EXTM3U url-tvg="http://n"\n#EXTINF:-1 group-title="N",New\nhttp://
 _PLAYLIST_URL = "https://s.example/list.m3u"
 
 
-def _serve_playlist(
-    web: testing.FakeWeb,
-) -> tuple[
-    list[ProviderRecord],
-    list[ProviderRecord],
-    list[tuple[str, int, str]],
-]:
+def _serve_playlist(web: testing.FakeWeb) -> tuple[list[ProviderRecord], list[ProviderRecord]]:
     """Configure one M3U source ``s`` and return the live data it yields."""
     _configure({"id": "s", "name": "s", "type": "m3u", "url": _PLAYLIST_URL, "epg_timeout": 9})
     _serve(web, _PLAYLIST_URL, _PLAYLIST)
-    cats, streams, epg_url = m3u.parse_m3u(_PLAYLIST, "s")
-    return cats, streams, [(epg_url, 9, "s")]
+    cats, streams, _ = m3u.parse_m3u(_PLAYLIST, "s")
+    return cats, streams
 
 
 def _serve_xtream(
@@ -183,29 +180,6 @@ http://test
         assert epg_url == ""
 
 
-class TestParseEpgUrls:
-    def test_parse_tuple_list(self):
-        raw = [["http://epg1.com", 120, "src1"], ["http://epg2.com", 60, "src2"]]
-        result = m3u.parse_epg_urls(raw)
-        assert len(result) == 2
-        assert result[0] == ("http://epg1.com", 120, "src1")
-        assert result[1] == ("http://epg2.com", 60, "src2")
-
-    def test_parse_tuple_passthrough(self):
-        raw = [("http://epg.com", 100, "s1")]
-        result = m3u.parse_epg_urls(raw)
-        assert result[0] == ("http://epg.com", 100, "s1")
-
-    def test_parse_empty(self):
-        assert m3u.parse_epg_urls([]) == []
-
-    def test_parse_skips_malformed(self):
-        raw = [["http://epg.com", 90], "plain_string", ["http://valid.com", 60, "src"]]
-        result = m3u.parse_epg_urls(raw)
-        assert len(result) == 1
-        assert result[0] == ("http://valid.com", 60, "src")
-
-
 class TestRefreshState:
     def test_get_refresh_in_progress(self):
         assert m3u.get_refresh_in_progress() is m3u._refresh_in_progress
@@ -260,10 +234,35 @@ class TestFetchSourceLiveData:
         assert result == ([], [], "https://a.example/xmltv.php?username=u&password=p", 120)
         assert "epg_url" not in _stored_sources()[0]
 
+    def test_can_skip_keeping_a_playlists_guide(self, web: testing.FakeWeb):
+        cats, streams = _serve_playlist(web)
+        result = m3u.fetch_source_live_data(m3u.get_sources()[0], persist_epg_url=False)
+        assert result == (cats, streams, "http://n", 9)
+        assert "epg_url" not in _stored_sources()[0]
+
+
+def test_xtream_live_url_of_a_removed_source_is_empty():
+    assert m3u.xtream_live_url({"stream_id": "gone_1", "source_id": "gone"}) == ""
+
+
+def test_xtream_live_url_names_the_sources_current_account():
+    _configure(
+        {
+            "id": "x",
+            "name": "x",
+            "type": "xtream",
+            "url": "https://x.example/",
+            "username": "u",
+            "password": "p#",
+        },
+    )
+    stream: ProviderRecord = {"stream_id": "x:42", "source_id": "x"}
+    assert m3u.xtream_live_url(stream, "ts") == "https://x.example/live/u/p%23/42.ts"
+
 
 class TestAggregateSourceData:
     @pytest.mark.parametrize("epg_enabled", [True, False])
-    def test_live_sources_share_normalization_without_persisting_epg(
+    def test_live_sources_share_normalization_and_keep_a_playlists_guide(
         self,
         web: testing.FakeWeb,
         epg_enabled: bool,
@@ -297,17 +296,26 @@ class TestAggregateSourceData:
         _serve(web, "https://m3u.example", playlist)
         m3u_cats, m3u_streams, _ = m3u.parse_m3u(playlist, "m3u")
 
-        cats, streams, epg_urls, failed = m3u._fetch_all_live_data()
+        cats, streams, failed = m3u._fetch_all_live_data()
 
         assert failed == set()
         assert cats == [{"category_id": "xtream_news", "source_id": "xtream"}, *m3u_cats]
-        assert [s["stream_id"] for s in streams] == [1, 2, "m3u:live"]
+        # Providers number independently; the source makes every id unique.
+        assert [s["stream_id"] for s in streams] == ["xtream:1", "xtream:2", "m3u:live"]
         assert streams[0]["category_ids"] == ["xtream_news"]
         assert streams[1]["category_ids"] == ["xtream_news", "xtream_sport"]
         assert all(s["source_id"] == "xtream" for s in streams[:2])
-        assert all(s["source_url"] == "https://xtream.example" for s in streams[:2])
+        # URLs come from the source's current settings, never from a copy in the cache.
+        assert not any(_COPIED_CREDENTIALS & s.keys() for s in streams)
         assert streams[-1] == m3u_streams[0]
-        assert epg_urls == (
+        # A playlist's advertised guide is kept, so finding it needs no second fetch.
+        # An Xtream guide URL is built from the source's account, so it is not frozen.
+        assert [s.get("epg_url") for s in _stored_sources()] == [
+            None,
+            "https://m3u.example/guide.xml",
+            None,
+        ]
+        assert m3u.epg_urls() == (
             [
                 ("https://xtream.example/xmltv.php?username=&password=", 90, "xtream"),
                 ("https://m3u.example/guide.xml", 91, "m3u"),
@@ -316,7 +324,6 @@ class TestAggregateSourceData:
             if epg_enabled
             else []
         )
-        assert all("epg_url" not in s for s in _stored_sources())
 
     def test_live_source_failure_does_not_drop_other_sources(
         self,
@@ -332,19 +339,44 @@ class TestAggregateSourceData:
             },
             {"id": "working", "name": "EPG source", "type": "epg", "url": "https://epg.example"},
         )
-        assert m3u._fetch_all_live_data() == (
-            [],
-            [],
-            [("https://epg.example", 120, "working")],
-            {"broken"},
-        )
+        assert m3u._fetch_all_live_data() == ([], [], {"broken"})
         assert web.urls == [_api("https://offline.example", "get_live_categories")]
         assert "Error loading source Offline source" in caplog.text
+
+    def test_guide_urls_follow_each_sources_current_settings(self, web: testing.FakeWeb):
+        _configure(
+            {
+                "id": "x",
+                "name": "x",
+                "type": "xtream",
+                "url": "https://x.example",
+                "username": "u",
+                "password": "old",
+                "epg_timeout": 5,
+            },
+            {
+                "id": "m",
+                "name": "m",
+                "type": "m3u",
+                "url": "https://m.example",
+                "epg_url": "https://m/e",
+            },
+            {"id": "p", "name": "p", "type": "m3u", "url": "https://p.example"},
+        )
+        settings = cache.load_server_settings()
+        settings["sources"][0]["password"] = "new"
+        cache.save_server_settings(settings)
+        assert m3u.epg_urls() == [
+            ("https://x.example/xmltv.php?username=u&password=new", 5, "x"),
+            ("https://m/e", 120, "m"),
+        ]
+        # A playlist that advertised no guide is not fetched again to ask.
+        assert web.urls == []
 
     def test_vod_sources_use_shared_loader_and_keep_order(self, web: testing.FakeWeb):
         vod = {
             "get_vod_categories": [{"category_id": "films"}],
-            "get_vod_streams": [{"stream_id": 1}],
+            "get_vod_streams": [{"stream_id": 1, "category_id": "films"}],
         }
         _configure(
             _serve_xtream(web, "a", **vod),
@@ -366,11 +398,15 @@ class TestAggregateSourceData:
             _api("https://b.example", "get_vod_categories", username="u", password="p"),
             _api("https://b.example", "get_vod_streams", username="u", password="p"),
         ]
+        # Both providers list a "films" category and movie 1; each keeps distinct ids.
         assert cats == [
-            {"category_id": "films", "source_id": "a"},
-            {"category_id": "films", "source_id": "b"},
+            {"category_id": "a_films", "source_id": "a"},
+            {"category_id": "b_films", "source_id": "b"},
         ]
-        assert streams == [{"stream_id": 1, "source_id": "a"}, {"stream_id": 1, "source_id": "b"}]
+        assert streams == [
+            {"stream_id": "a:1", "category_id": "a_films", "source_id": "a"},
+            {"stream_id": "b:1", "category_id": "b_films", "source_id": "b"},
+        ]
 
     def test_vod_source_failure_does_not_drop_other_sources(
         self,
@@ -388,8 +424,8 @@ class TestAggregateSourceData:
         )
         cats, streams, failed = m3u._fetch_vod_data()
         assert failed == {"broken"}
-        assert cats == [{"category_id": "films", "source_id": "working"}]
-        assert streams == [{"stream_id": 1, "source_id": "working"}]
+        assert cats == [{"category_id": "working_films", "source_id": "working"}]
+        assert streams == [{"stream_id": "working:1", "source_id": "working"}]
         assert "Failed to fetch VOD from source broken" in caplog.text
 
 
@@ -467,10 +503,11 @@ class TestStreamIds:
         ]
 
     def test_a_fetch_moves_view_counts_off_positional_ids(self, web: testing.FakeWeb):
-        cache.record_live_view("viewer", "ota", "ota_2")
+        # Positional ids were counted as ``<source>:<source>_<n>``.
+        cache.record_live_view("viewer", "ota:ota_2")
         _serve(web, _PLAYLIST_URL, "#EXTINF:-1,A\nhttp://h/a\n#EXTINF:-1,B\nhttp://h/b\n")
         m3u.fetch_m3u(_PLAYLIST_URL, "ota")
-        assert cache.load_live_view_counts("viewer") == {"ota:ota:b": 1}
+        assert cache.load_live_view_counts("viewer") == {"ota:b": 1}
 
     def test_an_id_never_takes_the_retired_positional_form(self):
         # Positional ids were "<source>_<n>"; a stored one must not name a new channel.
@@ -479,7 +516,7 @@ class TestStreamIds:
 
 
 class TestFetchSourceLiveDataPersistence:
-    def test_xtream_persists_epg_url_and_respects_disabled_epg(self, web: testing.FakeWeb):
+    def test_xtream_keeps_no_guide_url_and_respects_disabled_epg(self, web: testing.FakeWeb):
         config = _serve_xtream(
             web,
             "x",
@@ -488,16 +525,14 @@ class TestFetchSourceLiveDataPersistence:
         )
         _configure({**config, "epg_enabled": False, "epg_timeout": 33})
         cats, streams, epg_url, timeout = m3u.fetch_source_live_data(m3u.get_sources()[0])
-        assert (
-            _stored_sources()[0].get("epg_url")
-            == "https://x.example/xmltv.php?username=u&password=p"
-        )
+        # Its guide URL names the account, so it is built anew from the settings.
+        assert "epg_url" not in _stored_sources()[0]
         assert cats == [{"category_id": "x_1", "source_id": "x"}]
+        assert streams[0]["stream_id"] == "x:9"
         assert streams[0]["category_ids"] == []
-        assert streams[0]["source_username"] == "u"
-        assert streams[0]["source_password"] == "p"
+        assert not _COPIED_CREDENTIALS & streams[0].keys()
         assert streams[0]["source_type"] == "xtream"
-        assert (epg_url, timeout) == (None, 33)
+        assert (epg_url, timeout) == ("", 33)
 
     @pytest.mark.parametrize(
         ("answer", "offered"),
@@ -547,7 +582,7 @@ class TestFetchSourceLiveDataPersistence:
             },
         )
         _serve(web, "https://m.example/list.m3u", '#EXTM3U url-tvg="https://m/epg"\n')
-        assert m3u.fetch_source_live_data(m3u.get_sources()[0])[2] is None
+        assert m3u.fetch_source_live_data(m3u.get_sources()[0])[2] == ""
 
     def test_live_ts_is_asked_once_for_sources_not_refreshed_since(self, web: testing.FakeWeb):
         config = _serve_xtream(web, "x")
@@ -583,18 +618,84 @@ class TestFetchSourceLiveDataPersistence:
 
     def test_unknown_type_yields_nothing(self):
         source = cache.Source(id="z", name="z", type="other", url="https://z")
-        assert m3u.fetch_source_live_data(source) == ([], [], None, 120)
+        assert m3u.fetch_source_live_data(source) == ([], [], "", 120)
 
     def test_vod_ignores_non_xtream(self):
         source = cache.Source(id="m", name="m", type="m3u", url="https://m")
         assert m3u.fetch_source_vod_data(source) == ([], [])
 
 
-_LIVE: m3u.LiveData = {
-    "cats": [{"category_id": "c"}],
-    "streams": [{"stream_id": 1}],
-    "epg_urls": [],
-}
+_ADVERTISING_PLAYLIST = "https://m.example/list.m3u"
+
+
+class TestGuideUrl:
+    """A source's guide: its saved URL, else the one it advertises, else its own if guide-only."""
+
+    def test_live_data_prefers_the_saved_guide_url(self, web: testing.FakeWeb):
+        _configure(
+            {
+                "id": "m",
+                "name": "m",
+                "type": "m3u",
+                "url": _ADVERTISING_PLAYLIST,
+                "epg_url": "https://saved/epg",
+            },
+        )
+        _serve(web, _ADVERTISING_PLAYLIST, '#EXTM3U url-tvg="https://m/epg"\n')
+        assert m3u.fetch_source_live_data(m3u.get_sources()[0])[2] == "https://saved/epg"
+
+    @pytest.mark.parametrize(
+        ("source", "url", "asked"),
+        [
+            (
+                cache.Source(id="x", name="x", type="xtream", url="https://x", username="u"),
+                "https://x/xmltv.php?username=u&password=",
+                [],
+            ),
+            (
+                cache.Source(id="m", name="m", type="m3u", url=_ADVERTISING_PLAYLIST),
+                "https://m/epg",
+                [_ADVERTISING_PLAYLIST],
+            ),
+            (
+                cache.Source(id="m", name="m", type="m3u", url="https://m", epg_url="https://s"),
+                "https://s",
+                [],
+            ),
+            (cache.Source(id="e", name="e", type="epg", url="https://e"), "https://e", []),
+            (
+                cache.Source(id="e", name="e", type="epg", url="https://e", epg_url="https://s"),
+                "https://s",
+                [],
+            ),
+            (
+                cache.Source(
+                    id="x",
+                    name="x",
+                    type="xtream",
+                    url="https://x",
+                    epg_url="https://s",
+                    epg_enabled=False,
+                ),
+                "",
+                [],
+            ),
+            (cache.Source(id="o", name="o", type="other", url="https://o"), "", []),
+        ],
+    )
+    def test_guide_url_asks_a_source_only_without_a_saved_url(
+        self,
+        web: testing.FakeWeb,
+        source: cache.Source,
+        url: str,
+        asked: list[str],
+    ):
+        _serve(web, _ADVERTISING_PLAYLIST, '#EXTM3U url-tvg="https://m/epg"\n')
+        assert m3u.guide_url(source) == url
+        assert web.urls == asked
+
+
+_LIVE: m3u.LiveData = {"cats": [{"category_id": "c"}], "streams": [{"stream_id": 1}]}
 
 
 class TestLoadAllLiveData:
@@ -604,9 +705,9 @@ class TestLoadAllLiveData:
         threads: testing.ThreadRecorder,
     ):
         _serve_playlist(web)
-        _write_cache("live_data", {**_LIVE, "epg_urls": [["http://e", 5, "s"]]}, time.time())
+        _write_cache("live_data", _LIVE, time.time())
         result = m3u.load_all_live_data()
-        assert result == (_LIVE["cats"], _LIVE["streams"], [("http://e", 5, "s")])
+        assert result == (_LIVE["cats"], _LIVE["streams"])
         assert web.fetches == []
         assert threads.threads == []
 
@@ -617,7 +718,7 @@ class TestLoadAllLiveData:
     ):
         _write_cache("live_data", _LIVE, 900.0)
         testing.install_clock(monkeypatch, testing.FakeClock(now=1000.0), m3u)
-        assert m3u.load_all_live_data(ttl_seconds=100) == (_LIVE["cats"], _LIVE["streams"], [])
+        assert m3u.load_all_live_data(ttl_seconds=100) == (_LIVE["cats"], _LIVE["streams"])
         assert threads.threads == []
 
     @pytest.mark.parametrize("memory_has_live_lists", [True, False])
@@ -636,15 +737,12 @@ class TestLoadAllLiveData:
             mem.update({"live_categories": [], "live_streams": []})
         caplog.set_level(logging.INFO, logger="netv.m3u")
         result = m3u.load_all_live_data(ttl_seconds=10)
-        assert result == (_LIVE["cats"], _LIVE["streams"], [])
+        assert result == (_LIVE["cats"], _LIVE["streams"])
         assert len(threads.threads) == 1 and threads.threads[0].daemon
         assert threads.errors == []
-        assert _read_cache("live_data") == {
-            "cats": new[0],
-            "streams": new[1],
-            "epg_urls": [["http://n", 9, "s"]],
-        }
-        assert mem == {"epg_error": "kept", "epg_urls": new[2]}
+        # No guide URL is cached: an Xtream one carries the account's password.
+        assert _read_cache("live_data") == {"cats": new[0], "streams": new[1]}
+        assert mem == {"epg_error": "kept"}
         assert m3u.get_refresh_in_progress() == set()
         assert caplog.messages == ["Refreshing live data in background", "Live data refreshed"]
 
@@ -671,7 +769,6 @@ class TestLoadAllLiveData:
                 {"stream_id": "down:1", "source_id": "down"},
                 {"stream_id": "up:gone", "source_id": "up"},
             ],
-            "epg_urls": [("http://down-epg", 5, "down"), ("http://old", 5, "up")],
         }
         _write_cache("live_data", old, 0)
         m3u.load_all_live_data()
@@ -680,11 +777,9 @@ class TestLoadAllLiveData:
         assert saved is not None
         assert saved[0]["cats"] == [{"category_id": "up_x", "source_id": "up"}, old["cats"][0]]
         assert [s["stream_id"] for s in saved[0]["streams"]] == [
-            *(s["stream_id"] for s in up),
+            *(f"up:{s['stream_id']}" for s in up),
             "down:1",
         ]
-        assert [e[2] for e in saved[0]["epg_urls"]] == ["up", "down"]
-        assert saved[0]["epg_urls"][1] == ("http://down-epg", 5, "down")
 
     def test_refresh_with_every_source_down_keeps_the_channels(
         self,
@@ -696,7 +791,6 @@ class TestLoadAllLiveData:
         old: m3u.LiveData = {
             "cats": [{"category_id": "down_x", "source_id": "down"}],
             "streams": [{"stream_id": "down:1", "source_id": "down"}],
-            "epg_urls": [("http://down-epg", 5, "down")],
         }
         _write_cache("live_data", old, 0)
         m3u.load_all_live_data()
@@ -728,15 +822,13 @@ class TestLoadAllLiveData:
         caplog.set_level(logging.INFO, logger="netv.m3u")
         assert m3u.load_all_live_data() == new
         assert caplog.messages == ["No live cache, fetching"]
-        assert _read_cache("live_data") == {
-            "cats": new[0],
-            "streams": new[1],
-            "epg_urls": [["http://n", 9, "s"]],
-        }
+        assert _read_cache("live_data") == {"cats": new[0], "streams": new[1]}
+        # The playlist's guide is kept with the source instead.
+        assert _stored_sources()[0].get("epg_url") == "http://n"
 
     def test_nothing_fetched_is_not_cached(self, web: testing.FakeWeb):
         _configure(_serve_xtream(web, "down"))
-        assert m3u.load_all_live_data() == ([], [], [])
+        assert m3u.load_all_live_data() == ([], [])
         assert not (cache.CACHE_DIR / "live_data.json").exists()
 
     def test_categories_alone_are_cached(self, web: testing.FakeWeb):
@@ -759,11 +851,10 @@ class TestLoadAllLiveData:
         monkeypatch: pytest.MonkeyPatch,
     ):
         _serve_playlist(web)
-        filled = {**_LIVE, "epg_urls": [["http://e", 5, "s"]]}
-        lock = testing.ContendedLock(lambda: cache.save_file_cache("live_data", filled))
+        lock = testing.ContendedLock(lambda: cache.save_file_cache("live_data", _LIVE))
         monkeypatch.setattr(m3u, "_fetch_locks", {**m3u._fetch_locks, "live": lock})
         result = m3u.load_all_live_data()
-        assert result == (_LIVE["cats"], _LIVE["streams"], [("http://e", 5, "s")])
+        assert result == (_LIVE["cats"], _LIVE["streams"])
         assert lock.acquired == 1
         assert web.fetches == []
 
@@ -779,9 +870,23 @@ class TestCachedReaders:
         }
         assert readers[name]() is None
 
-    def test_missing_epg_urls_default_to_none(self):
-        _write_cache("live_data", {"cats": [], "streams": []}, 5)
-        assert m3u.cached_live_data() == ({"cats": [], "streams": [], "epg_urls": []}, 5)
+    def test_guide_urls_an_older_release_cached_are_dropped(self):
+        _configure({"id": "m", "name": "m", "type": "m3u", "url": "https://m.example"})
+        old = [["https://m/epg", 5, "m"], ["https://x/xmltv.php?password=old", 5, "x"]]
+        _write_cache("live_data", {"cats": [], "streams": [], "epg_urls": old}, 5)
+        assert m3u.cached_live_data() == ({"cats": [], "streams": []}, 5)
+        # Reading the cache changes no settings; moving a guide is migrate's.
+        assert "epg_url" not in _stored_sources()[0]
+
+    def test_cached_streams_drop_credentials_an_older_release_copied(self):
+        stream = {
+            "stream_id": "x_1",
+            "source_url": "http://old.test",
+            "source_username": "u",
+            "source_password": "stale",
+        }
+        _write_cache("live_data", {"cats": [], "streams": [stream]}, 5)
+        assert m3u.cached_live_data() == ({"cats": [], "streams": [{"stream_id": "x_1"}]}, 5)
 
     def test_cached_streams_keep_unknown_provider_keys(self):
         stream = {"stream_id": 1, "provider_extension": {"x": [True]}}
@@ -971,16 +1076,6 @@ _SOURCES: list[cache.SourceConfig] = [
 
 
 class TestXtreamClientLookup:
-    def test_first_xtream_client(self):
-        _configure(*_SOURCES)
-        client = m3u.get_first_xtream_client()
-        assert client is not None
-        assert (client.base_url, client.username) == ("https://a.example", "ua")
-
-    def test_first_xtream_client_none(self):
-        _configure(*_SOURCES[:1])
-        assert m3u.get_first_xtream_client() is None
-
     def test_client_by_source(self):
         _configure(*_SOURCES)
         client = m3u.get_xtream_client_by_source("b")
@@ -1002,13 +1097,17 @@ class TestFetchSeriesData:
                 web,
                 "ok",
                 get_series_categories=[{"category_id": "1"}],
-                get_series=[{"series_id": 5}],
+                get_series=[{"series_id": 5, "category_id": 1}, {"series_id": 6}],
             ),
         )
         cats, series, failed = m3u._fetch_series_data()
         assert failed == {"broken"}
-        assert cats == [{"category_id": "1", "source_id": "ok"}]
-        assert series == [{"series_id": 5, "source_id": "ok"}]
+        assert cats == [{"category_id": "ok_1", "source_id": "ok"}]
+        # A listing without a category is left without one.
+        assert series == [
+            {"series_id": "ok:5", "category_id": "ok_1", "source_id": "ok"},
+            {"series_id": "ok:6", "source_id": "ok"},
+        ]
         assert "https://m" not in web.urls
         assert "Failed to fetch series from source broken" in caplog.text
 

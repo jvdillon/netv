@@ -173,7 +173,6 @@ final class APIClient {
                 baseURL: baseURL,
                 rawURLString: rawURLString,
                 rawURLToken: playerConfigString("rawUrlToken", in: html) ?? "",
-                sourceID: playerConfigString("sourceId", in: html) ?? "",
                 deinterlaceFallback: playerConfigBool("deinterlaceFallback", in: html) ?? true,
                 bandwidthSaver: bandwidthSaver,
                 archive: catchupStart != nil
@@ -319,7 +318,6 @@ final class APIClient {
         baseURL: URL,
         rawURLString: String,
         rawURLToken: String,
-        sourceID: String,
         deinterlaceFallback: Bool,
         bandwidthSaver: Bool,
         archive: Bool = false
@@ -337,7 +335,6 @@ final class APIClient {
             // Archived programs are finite recordings, so they play as seekable VOD.
             URLQueryItem(name: "content_type", value: archive ? "movie" : "live"),
             URLQueryItem(name: "deinterlace_fallback", value: deinterlaceFallback ? "1" : "0"),
-            URLQueryItem(name: "source_id", value: sourceID),
             URLQueryItem(name: "bandwidth_saver", value: bandwidthSaver && !archive ? "true" : "false"),
             // AVPlayer decodes Dolby Digital (Plus), so surround can pass through untouched.
             URLQueryItem(name: "audio_passthrough", value: "true")

@@ -12,6 +12,7 @@ from xml.etree.ElementTree import Element
 import logging
 import os
 import re
+import sqlite3
 import time
 import zlib
 
@@ -170,97 +171,33 @@ def get_icon(channel_id: str) -> str:
     return cast(str, row["url"]) if row else ""
 
 
-def get_programs_in_range(
-    channel_id: str,
-    start: datetime,
-    end: datetime,
-    preferred_source_id: str = "",
-) -> list[Program]:
-    """Get programs for a channel within a time range.
-
-    Args:
-        channel_id: XMLTV channel identifier.
-        start: Beginning of the requested interval.
-        end: End of the requested interval.
-        preferred_source_id: Source preferred when listings overlap.
-
-    Returns:
-        programs: Matching programs ordered by start time.
-    """
-    conn = db.connection()
-    start_ts = start.timestamp()
-    end_ts = end.timestamp()
-
-    rows = conn.execute(
-        """
-        SELECT channel_id, title, start_ts, stop_ts, desc, source_id
-        FROM programs
-        WHERE channel_id = ? AND stop_ts > ? AND start_ts < ?
-        ORDER BY start_ts
-        """,
-        (channel_id, start_ts, end_ts),
-    ).fetchall()
-
-    programs = [
-        Program(
-            channel_id=row["channel_id"],
-            title=row["title"],
-            start=datetime.fromtimestamp(row["start_ts"], tz=timezone.utc),
-            stop=datetime.fromtimestamp(row["stop_ts"], tz=timezone.utc),
-            desc=row["desc"] or "",
-            source_id=row["source_id"] or "",
-        )
-        for row in rows
-    ]
-
-    if not preferred_source_id or len(programs) <= 1:
-        return programs
-
-    # Deduplicate overlapping programs, preferring the preferred source.
-    result: list[Program] = []
-    for p in programs:
-        dominated = False
-        for i, existing in enumerate(result):
-            if p.start < existing.stop and p.stop > existing.start:
-                if p.source_id == preferred_source_id and existing.source_id != preferred_source_id:
-                    result[i] = p
-                dominated = True
-                break
-        if not dominated:
-            result.append(p)
-    return sorted(result, key=lambda p: p.start)
-
-
 def get_programs_batch(
-    channel_ids: list[str],
+    guides: Iterable[tuple[str, str]],
     start: datetime,
     end: datetime,
-    preferred_sources: dict[str, str] | None = None,
     *,
+    conn: sqlite3.Connection | None = None,
     chunk_size: int = 500,
-) -> dict[str, list[Program]]:
-    """Get programs for multiple channels in a single query.
+) -> dict[tuple[str, str], list[Program]]:
+    """Get the programs each stream's guide lists within a time range.
+
+    Several feeds can list one channel. Where their programs overlap, the guide's
+    own source wins; otherwise the earliest program does.
 
     Args:
-        channel_ids: List of EPG channel IDs to query
-        start: Start of time window
-        end: End of time window
-        preferred_sources: Optional dict mapping channel_id -> preferred source_id
-            for deduplication. If provided, overlapping programs from the preferred
-            source will be kept over programs from other sources.
+        guides: ``(channel_id, source_id)`` of each stream: its XMLTV id and source.
+        start: Start of time window.
+        end: End of time window.
+        conn: Guide database to read; this thread's connection when omitted.
         chunk_size: Channel IDs per query, below SQLite's parameter limit.
 
     Returns:
-        programs: Matching programs grouped by channel identifier.
+        programs: Each guide's programs ordered by start time.
     """
-    if not channel_ids:
-        return {}
-    conn = db.connection()
-    start_ts = start.timestamp()
-    end_ts = end.timestamp()
-    result: dict[str, list[Program]] = {ch: [] for ch in channel_ids}
-
-    # Process in chunks to avoid huge IN clauses.
+    guides = list(guides)
+    by_channel: dict[str, list[Program]] = {channel_id: [] for channel_id, _ in guides}
+    channel_ids = list(by_channel)
+    conn = conn or db.connection()
     for i in range(0, len(channel_ids), chunk_size):
         chunk = channel_ids[i : i + chunk_size]
         placeholders = ",".join("?" * len(chunk))
@@ -271,33 +208,26 @@ def get_programs_batch(
             WHERE channel_id IN ({placeholders}) AND stop_ts > ? AND start_ts < ?
             ORDER BY channel_id, start_ts
             """,
-            [*chunk, start_ts, end_ts],
+            [*chunk, start.timestamp(), end.timestamp()],
         ).fetchall()
         for row in rows:
-            result[row["channel_id"]].append(
-                Program(
-                    channel_id=row["channel_id"],
-                    title=row["title"],
-                    start=datetime.fromtimestamp(row["start_ts"], tz=timezone.utc),
-                    stop=datetime.fromtimestamp(row["stop_ts"], tz=timezone.utc),
-                    desc=row["desc"] or "",
-                    source_id=row["source_id"] or "",
-                ),
-            )
-
-    # Deduplicate overlapping programs if preferred_sources provided.
-    if preferred_sources is not None:
-        for ch_id in result:
-            if ch_id in preferred_sources and result[ch_id]:
-                result[ch_id] = _dedupe_programs(result[ch_id], preferred_sources[ch_id])
-
-    channels_with_programs = sum(1 for progs in result.values() if progs)
-    log.debug(
-        "EPG batch query: requested %d channel IDs, found programs for %d",
-        len(channel_ids),
-        channels_with_programs,
-    )
-    return result
+            # A case-insensitive column can match an id that was not asked for.
+            programs = by_channel.get(row["channel_id"])
+            if programs is not None:
+                programs.append(
+                    Program(
+                        channel_id=row["channel_id"],
+                        title=row["title"],
+                        start=datetime.fromtimestamp(row["start_ts"], tz=timezone.utc),
+                        stop=datetime.fromtimestamp(row["stop_ts"], tz=timezone.utc),
+                        desc=row["desc"] or "",
+                        source_id=row["source_id"] or "",
+                    ),
+                )
+    return {
+        (channel_id, source_id): _without_overlaps(by_channel[channel_id], source_id)
+        for channel_id, source_id in guides
+    }
 
 
 def get_icons_batch(channel_ids: list[str], *, chunk_size: int = 500) -> dict[str, str]:
@@ -685,24 +615,16 @@ def fetch_epg(
     return program_count
 
 
-def _dedupe_programs(programs: list[Program], preferred_source_id: str) -> list[Program]:
-    """Deduplicate overlapping programs, preferring the preferred source."""
-    if not preferred_source_id or len(programs) <= 1:
-        return programs
-    result: list[Program] = []
+def _without_overlaps(programs: list[Program], source_id: str) -> list[Program]:
+    """Drop overlapped programs, ``programs`` in start order: ``source_id``'s, else the first, win."""
+    kept: list[Program] = []
     for p in programs:
-        dominated = False
-        for i, existing in enumerate(result):
-            # Check for overlap.
-            if p.start < existing.stop and p.stop > existing.start:
-                # Prefer the preferred source.
-                if p.source_id == preferred_source_id and existing.source_id != preferred_source_id:
-                    result[i] = p
-                dominated = True
-                break
-        if not dominated:
-            result.append(p)
-    return sorted(result, key=lambda p: p.start)
+        overlaps = [k for k in kept if p.start < k.stop and p.stop > k.start]
+        if not overlaps:
+            kept.append(p)
+        elif p.source_id == source_id and all(k.source_id != source_id for k in overlaps):
+            kept = [k for k in kept if k not in overlaps] + [p]
+    return sorted(kept, key=lambda p: p.start)
 
 
 # A programme without both times is skipped: placing it at "now" would show it as airing

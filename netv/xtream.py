@@ -56,22 +56,60 @@ def credentials_path(username: str, password: str) -> str:
     return f"{_path_segment(username)}/{_path_segment(password)}"
 
 
-def live_stream_url(stream: Mapping[str, MutablePlainTree]) -> str:
-    """The upstream HLS URL of a cached Xtream live stream.
+def tagged_id(source_id: str, upstream: str | int) -> str:
+    """The catalog id of a source's channel, movie or series: ``<source>:<upstream>``.
+
+    Providers number their titles independently, so only the source makes an id
+    unique. An id that already names its source is kept as it is, as is a missing one.
 
     Args:
-        stream: Cached live stream with its source's URL and credentials.
+        source_id: Configured source that lists the title.
+        upstream: The provider's own id, or an id already tagged.
 
     Returns:
-        url: ``<source>/live/<user>/<password>/<upstream id>.m3u8``.
+        item_id: The source-qualified id, or "" for a missing one.
     """
-    base = text_field(stream, "source_url").rstrip("/")
-    credentials = credentials_path(
-        text_field(stream, "source_username"),
-        text_field(stream, "source_password"),
-    )
-    upstream_id = text_field(stream, "stream_id").rpartition("_")[2]
-    return f"{base}/live/{credentials}/{upstream_id}.m3u8"
+    text = str(upstream)
+    return text if not text or ":" in text else f"{source_id}:{text}"
+
+
+def tagged_category_id(source_id: str, category_id: MutablePlainTree) -> str:
+    """The catalog id of a source's category: ``<source>_<category>``.
+
+    Providers number categories independently too. An id that already names its
+    source is kept as it is, as is a missing one.
+
+    Args:
+        source_id: Configured source that lists the category.
+        category_id: The provider's own id, or an id already tagged.
+
+    Returns:
+        category_id: The source-qualified id, or "" for a missing one.
+    """
+    text = "" if category_id is None else str(category_id)
+    return text if not text or text.startswith(f"{source_id}_") else f"{source_id}_{text}"
+
+
+def tag_categories(record: ProviderRecord, source_id: str) -> None:
+    """Qualify a category's, movie's or series' category ids with its source, in place."""
+    if "category_id" in record:
+        record["category_id"] = tagged_category_id(source_id, record["category_id"])
+    if isinstance(ids := record.get("category_ids"), list):
+        record["category_ids"] = [tagged_category_id(source_id, c) for c in ids]
+
+
+def split_id(item_id: str) -> tuple[str, str]:
+    """Split a ``tagged_id`` into its source and the provider's own id.
+
+    Args:
+        item_id: A catalog id; an untagged one names no source.
+
+    Returns:
+        source_id: The source the id names, or "".
+        upstream: The provider's own id, as its API and stream URLs take it.
+    """
+    source_id, _, upstream = item_id.rpartition(":")
+    return source_id, upstream
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -126,13 +164,13 @@ class XtreamClient:
             list[ProviderRecord],
         )
 
-    def get_series_info(self, series_id: int) -> ProviderRecord:
+    def get_series_info(self, series_id: int | str) -> ProviderRecord:
         return json_loads(
             self._api("get_series_info", series_id=series_id),
             dict[str, MutablePlainTree],
         )
 
-    def get_vod_info(self, vod_id: int) -> ProviderRecord:
+    def get_vod_info(self, vod_id: int | str) -> ProviderRecord:
         return json_loads(self._api("get_vod_info", vod_id=vod_id), dict[str, MutablePlainTree])
 
     def get_short_epg(self, stream_id: int, limit: int = 10) -> ProviderRecord:
@@ -142,14 +180,14 @@ class XtreamClient:
             dict[str, MutablePlainTree],
         )
 
-    def build_stream_url(self, stream_type: str, stream_id: int, ext: str = "") -> str:
+    def build_stream_url(self, stream_type: str, stream_id: int | str, ext: str = "") -> str:
         credentials = credentials_path(self.username, self.password)
         base = f"{self.base_url}/{stream_type}/{credentials}/{stream_id}"
         return f"{base}.{ext}" if ext else base
 
     def build_timeshift_url(
         self,
-        stream_id: int,
+        stream_id: int | str,
         duration: int,
         start: str,
         ext: str = "ts",

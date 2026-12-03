@@ -282,6 +282,12 @@ def test_dated_playlist_unwraps_33_bit_pts_rollover(tmp_path: pathlib.Path):
     assert dates == {"wrapped.ts": pytest.approx(102)}
 
 
+def test_a_stream_time_s_date_wraps_with_the_rollover():
+    rollover = (1 << 33) / 90_000
+    assert fast_start.stream_date(12.5, 10, 1000) == 1002.5
+    assert fast_start.stream_date(1, rollover - 1, 100) == pytest.approx(102)
+
+
 def test_dated_playlist_never_dates_tags(tmp_path: pathlib.Path):
     content = "#EXTM3U\n#EXT-X-VERSION:3\n"
     stale = {"#EXTM3U": 5.0, "#EXT-X-VERSION:3": 5.0}
@@ -366,7 +372,7 @@ def _workers(directory: str, *, restarting: bool = False) -> list[list[str]]:
         for hardware in ("software", "nvenc+software", "amf+software", "qsv", "vaapi")
         for upscale in (False, True)
     ]
-    return [*encoders, fast_start.remux_command(directory, restarting=restarting)]
+    return [*encoders, fast_start.remux_command(directory, None, restarting=restarting)]
 
 
 def test_workers_read_the_relay_from_stdin(tmp_path: pathlib.Path):
@@ -511,6 +517,16 @@ def test_a_spliced_playlist_continues_through_another_switch(tmp_path: pathlib.P
     assert "#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n" in rolled
 
 
+def test_segment_durations_are_read_as_listed():
+    content = (
+        "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:7\n"
+        "#EXTINF:4.004000,\nseg007.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2.002,\nseg008.ts\n"
+        "#EXT-X-ENDLIST\n"
+    )
+    assert fast_start.segment_durations(content) == [("seg007.ts", 4.004), ("seg008.ts", 2.002)]
+    assert fast_start.segment_durations("#EXTM3U\nuntimed.ts\n") == [("untimed.ts", 0.0)]
+
+
 def test_a_rendition_starts_where_its_first_segment_does(tmp_path: pathlib.Path):
     assert fast_start.playlist_start_pts(str(tmp_path), _rendition(tmp_path, "low", [10], 0)) == 10
     assert fast_start.playlist_start_pts(str(tmp_path), "#EXTM3U\n") is None
@@ -541,9 +557,28 @@ def test_recorder_reads_the_relay_and_stops_with_the_program():
     assert not any("dnn_processing" in arg for arg in cmd)
     # Nothing serves a recording's bars to a player.
     assert "-filter:v" not in cmd
-    # Without probe facts ffmpeg analyzes the stream itself.
+    # Without probe facts ffmpeg analyzes the relay itself, as a live worker does.
     unprobed = fast_start.recorder_command("/r", "software", "1080p", "high", 60, None)
-    assert "-analyzeduration" in unprobed
+    worker = fast_start.encoder_command("/s", "software", "1080p", True, allow_upscale=False)
+    for option in ("-probesize", "-analyzeduration"):
+        assert unprobed[unprobed.index(option) + 1] == worker[worker.index(option) + 1]
+
+
+def test_a_recording_of_a_field_capable_broadcast_keeps_the_deinterlacer():
+    """A live sample shows one moment: the channel may switch to 1080i later."""
+    source = MediaInfo(video_codec="mpeg2video", audio_codec="ac3", pix_fmt="yuv420p", height=1080)
+    cmd = fast_start.recorder_command("/r", "software", "1080p", "high", 60, source)
+    assert "yadif=0:-1:1," in cmd[cmd.index("-vf") + 1]
+
+
+def test_every_live_worker_keeps_the_sources_timestamps(tmp_path: pathlib.Path):
+    """Detections and program dates read the source's timestamps; segments must match.
+
+    The MPEG-TS muxer otherwise delays every timestamp by twice -max_delay.
+    """
+    for command in _workers(str(tmp_path)):
+        assert command[command.index("-max_delay") + 1] == "0"
+        assert command.count("-max_delay") == 1
 
 
 def test_restart_commands_append_after_a_discontinuity(tmp_path: pathlib.Path):
@@ -681,6 +716,14 @@ def test_encoder_command_for_an_interlaced_surround_broadcast(
         "h264_nvenc",
         "-preset",
         "p4",
+        "-rc",
+        "vbr",
+        "-b:v",
+        "6000000",
+        "-maxrate",
+        "8000000",
+        "-bufsize",
+        "8000000",
         "-spatial-aq",
         "1",
         "-temporal-aq",
@@ -697,14 +740,14 @@ def test_encoder_command_for_an_interlaced_surround_broadcast(
         "384k",
         "-profile:a",
         "aac_low",
-        "-max_delay",
-        "5000000",
         "-bf",
         "0",
         "-force_key_frames",
         keyframes,
         "-forced-idr",
         "1",
+        "-max_delay",
+        "0",
         "-f",
         "hls",
         "-hls_time",
@@ -717,14 +760,6 @@ def test_encoder_command_for_an_interlaced_surround_broadcast(
         "/s/low_%06d.ts",
         "-hls_flags",
         "delete_segments+temp_file",
-        "-rc",
-        "vbr",
-        "-b:v",
-        "6000000",
-        "-maxrate",
-        "8000000",
-        "-bufsize",
-        "8000000",
         "/s/low.m3u8",
     ]
 
@@ -771,7 +806,7 @@ def test_ready_bitrate_boundaries(tmp_path: pathlib.Path, monkeypatch: pytest.Mo
 def test_encoder_uses_bounded_bitrate(
     tmp_path: pathlib.Path,
     hardware: HwAccel,
-    resolution: str,
+    resolution: cache.MaxResolution,
     target: str,
     maximum: str,
 ):
@@ -840,7 +875,7 @@ def test_master_playlist_reserves_surround_audio_bandwidth():
 
 @pytest.mark.parametrize("resolution,bandwidth", [("720p", 6_600_000), ("4k", 22_000_000)])
 def test_master_playlist_labels_the_single_rendition_at_encoder_resolution(
-    resolution: str,
+    resolution: cache.MaxResolution,
     bandwidth: int,
 ):
     assert fast_start.master_playlist(resolution) == (
@@ -876,7 +911,7 @@ def fast_session(
         bandwidth_saver=bandwidth_saver,
         audio_passthrough=False,
         dvr=False,
-        bars="hide",
+        bars="show",
     )
     return transcode.FastLiveSession(
         dir=str(directory),
@@ -934,7 +969,7 @@ async def test_shared_session_runs_one_worker_fed_by_the_relay(
     upstreams: FakeUpstreams,
     segment_duration: float,
     bandwidth_saver: bool,
-    resolution: str,
+    resolution: cache.MaxResolution,
     bitrate: str,
     upscale: bool,
 ):
@@ -1244,6 +1279,26 @@ def test_hls_source_command_remuxes_to_stdout():
     assert "-user_agent" not in fast_start.source_command(url, None, "")
 
 
+def test_an_archive_is_remuxed_at_real_time_after_a_burst():
+    """An archive arrives ~40x faster than it plays; the live window would outrun it."""
+    url = "http://provider.test/timeshift/u/p/120/2026-12-03:16-15/7.ts"
+    cmd = fast_start.source_command(url, None, "", archive_burst_sec=10)
+    assert cmd[cmd.index("-i") - 8 : cmd.index("-i") + 2] == [
+        "-readrate",
+        "1",
+        "-readrate_initial_burst",
+        "10",
+        "-probesize",
+        "5000000",
+        "-analyzeduration",
+        "1000000",
+        "-i",
+        url,
+    ]
+    assert "hls" not in cmd
+    assert cmd[-9:] == ["-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-f", "mpegts", "pipe:1"]
+
+
 @pytest.mark.asyncio
 async def test_startup_cancellation_closes_the_upstream(
     tmp_path: pathlib.Path,
@@ -1338,6 +1393,7 @@ def test_the_bar_detector_decodes_only_keyframes():
     """Apart from the encoder, so it cannot stall it: 0.5% of a core for 1080i MPEG-2."""
     assert fast_start.detector_command() == [
         "ffmpeg",
+        "-copyts",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -1352,6 +1408,7 @@ def test_the_bar_detector_decodes_only_keyframes():
         "-map",
         "0:v:0",
         "-filter:v",
+        "drawbox=x=0:y=0:w=iw:h=ih/100:c=black:t=fill,"
         "drawbox=x=0:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
         "drawbox=x=iw*4/5:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
         "drawbox=x=0:y=ih*4/5:w=iw/5:h=ih/5:c=black:t=fill,"
@@ -1381,6 +1438,14 @@ def test_the_bar_detector_decodes_only_keyframes():
         ),
         # A 4:3 picture.
         ("drawbox=x=240:y=0:w=1440:h=1080:c=gray:t=fill", CropBox(left=0.125, width=0.75)),
+        # Closed-caption data on the top two lines, as SD broadcasts carry line 21.
+        (
+            "drawbox=x=0:y=140:w=1920:h=800:c=gray:t=fill,"
+            "drawbox=x=400:y=0:w=1100:h=2:c=white:t=fill",
+            CropBox(top=round(140 / 1080, 4), height=round(800 / 1080, 4)),
+        ),
+        # Picture reaching the top line is not cut there.
+        ("drawbox=x=0:y=0:w=1920:h=1080:c=gray:t=fill", CropBox()),
     ],
 )
 def test_the_bar_detector_finds_a_letterboxed_channel_s_shape(
@@ -1398,11 +1463,12 @@ def test_the_bar_detector_finds_a_letterboxed_channel_s_shape(
             "-f",
             "lavfi",
             "-i",
-            f"color=black:s=1920x1080:r=5:d=4,{drawn}",
+            # Two keyframes, the fewest a change needs; nothing else is decoded.
+            f"color=black:s=1920x1080:r=1:d=2,{drawn}",
             "-c:v",
             "mpeg2video",
             "-g",
-            "5",
+            "1",
             str(source),
         ],
         check=True,
@@ -1420,10 +1486,14 @@ def test_the_bar_detector_finds_a_letterboxed_channel_s_shape(
         theirs.close()
         detections = ours.makefile("rb").readlines()
     reader, tracker = DetectionReader(), CropTracker(width=1920, height=1080)
+    times = []
     for line in detections:
         if (detection := reader.feed(line)) is not None:
             tracker.feed(detection)
+            times.append(detection.pts)
     assert tracker.picture == picture
+    # Detections carry the stream's own timestamps, which its segments' dates follow.
+    assert times[0] == pytest.approx(fast_start.first_video_pts(source.read_bytes()), abs=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -1440,9 +1510,9 @@ def test_remux_command_copies_the_relay_into_the_dvr_window(
 ):
     configure(tmp_path, live_dvr_mins=30)
     command = (
-        fast_start.remux_command("/s", restarting=True)
+        fast_start.remux_command("/s", None, restarting=True)
         if restarting
-        else fast_start.remux_command("/s")
+        else fast_start.remux_command("/s", None)
     )
     assert command == [
         "ffmpeg",
@@ -1478,6 +1548,13 @@ def test_remux_command_copies_the_relay_into_the_dvr_window(
         flags,
         "/s/low.m3u8",
     ]
+
+
+def test_a_remux_copies_the_audio_track_its_sample_chose():
+    """The track the probe judged copyable, not whichever comes first."""
+    sample = MediaInfo(video_codec="h264", audio_codec="aac", pix_fmt="yuv420p", audio_index=2)
+    command = fast_start.remux_command("/s", sample)
+    assert command[command.index("0:v:0") + 2] == "0:2"
 
 
 @pytest.mark.parametrize("deinterlace", [False, True])
@@ -1547,7 +1624,7 @@ async def test_dvr_copyable_source_stream_copies_the_relay(
     assert result["playlist"] == f"/transcode/{result['session_id']}/low.m3u8"
     assert "master_playlist" in result
     [remux_cmd] = launcher.commands
-    assert remux_cmd == fast_start.remux_command(str(directory))
+    assert remux_cmd == fast_start.remux_command(str(directory), None)
     # The DVR window: 60 minutes of 1-second segments.
     assert remux_cmd[remux_cmd.index("-hls_list_size") + 1] == "3600"
     # Routing probes the relay's sample; nothing else opens the upstream URL.

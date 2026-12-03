@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import NotRequired, TypedDict
 from urllib import parse
 
@@ -28,15 +27,26 @@ from netv.cache import (
     update_source_epg_url,
 )
 from netv.util import safe_urlopen
-from netv.xtream import ProviderRecord, XtreamClient, text_field
+from netv.xtream import (
+    ProviderRecord,
+    XtreamClient,
+    split_id,
+    tag_categories,
+    tagged_category_id,
+    tagged_id,
+    text_field,
+)
 
 
 class LiveData(TypedDict):
-    """Live categories, streams, and guide URLs of every source."""
+    """Live categories and streams of every source.
+
+    Guide URLs are not among them: an Xtream one carries the account, so each is
+    built from the source's current settings when needed (``epg_urls``).
+    """
 
     cats: list[ProviderRecord]
     streams: list[ProviderRecord]
-    epg_urls: list[tuple[str, int, str]]
 
 
 class VodData(TypedDict):
@@ -172,7 +182,7 @@ def fetch_m3u(
 def fetch_source_live_data(
     source: Source,
     persist_epg_url: bool = True,
-) -> tuple[list[ProviderRecord], list[ProviderRecord], str | None, int]:
+) -> tuple[list[ProviderRecord], list[ProviderRecord], str, int]:
     """Fetch live data for a single source.
 
     Args:
@@ -182,12 +192,12 @@ def fetch_source_live_data(
     Returns:
         cats: Source-qualified categories.
         streams: Source-qualified stream metadata.
-        epg_url: Enabled guide URL, or None.
+        epg_url: The source's ``guide_url``, or "" when it has none.
         epg_timeout: Source's guide request timeout in seconds.
     """
     cats: list[ProviderRecord] = []
     streams: list[ProviderRecord] = []
-    epg_url: str | None = None
+    detected_epg = ""
 
     if source.type == "xtream":
         client = _make_client(source)
@@ -196,31 +206,64 @@ def fetch_source_live_data(
         _learn_live_ts(source.id, client)
         for c in cats:
             c["source_id"] = source.id
-            c["category_id"] = f"{source.id}_{c['category_id']}"
+            c["category_id"] = tagged_category_id(source.id, c["category_id"])
         for s in streams:
             s["source_id"] = source.id
+            _tag_id(s, source.id, "stream_id")
             s["source_type"] = "xtream"
-            s["source_url"] = source.url
-            s["source_username"] = source.username
-            s["source_password"] = source.password
             ids = s.get("category_ids")
             orig_cats = ids if isinstance(ids, list) and ids else [s.get("category_id")]
             s["category_ids"] = [
-                f"{source.id}_{c}" for c in orig_cats if c is not None and c not in ("", 0)
+                tagged_category_id(source.id, c) for c in orig_cats if c not in (None, "", 0)
             ]
         detected_epg = client.epg_url
-        if persist_epg_url:
-            update_source_epg_url(source.id, detected_epg)
-        epg_url = detected_epg if source.epg_enabled else None
     elif source.type == "m3u":
         cats, streams, detected_epg = fetch_m3u(source.url, source.id)
+        # Kept so ``epg_urls`` need not fetch the playlist again to find it. An
+        # Xtream guide URL is not: it names the account, and would keep an old
+        # password after the source is edited.
         if persist_epg_url:
             update_source_epg_url(source.id, detected_epg)
-        epg_url = detected_epg if source.epg_enabled else None
-    elif source.type == "epg":
-        epg_url = source.url
+    return cats, streams, guide_url(source, detected_epg), source.epg_timeout
 
-    return cats, streams, epg_url, source.epg_timeout
+
+def guide_url(source: Source, detected: str | None = None) -> str:
+    """The guide URL a source's listings come from.
+
+    The saved URL (an override, or an earlier detection) wins over the one the
+    source advertises now; a guide-only source's own URL comes last.
+
+    Args:
+        source: Configured source.
+        detected: URL the source advertises; None asks it, fetching an M3U playlist.
+
+    Returns:
+        url: Guide URL, or "" when the source has none or its guide is disabled.
+    """
+    if not source.epg_enabled:
+        return ""
+    if detected is None and not source.epg_url:
+        match source.type:
+            case "xtream":
+                detected = _make_client(source).epg_url
+            case "m3u":
+                detected = fetch_m3u(source.url, source.id)[2]
+            case _:
+                detected = ""
+    return source.epg_url or detected or (source.url if source.type == "epg" else "")
+
+
+def epg_urls() -> list[tuple[str, int, str]]:
+    """Every source's guide URL, from its current settings, with timeout and id.
+
+    A playlist is not fetched to ask: a live fetch keeps what it advertises with
+    the source. An Xtream guide URL is built from the account as configured now.
+
+    Returns:
+        epg_urls: ``(url, timeout, source_id)`` of each source with a guide.
+    """
+    found = ((s, guide_url(s, "" if s.type == "m3u" else None)) for s in get_sources())
+    return [(url, s.epg_timeout, s.id) for s, url in found if url]
 
 
 def fetch_source_vod_data(source: Source) -> tuple[list[ProviderRecord], list[ProviderRecord]]:
@@ -241,28 +284,12 @@ def fetch_source_vod_data(source: Source) -> tuple[list[ProviderRecord], list[Pr
     # Tag with source_id for playback.
     for c in cats:
         c["source_id"] = source.id
+        tag_categories(c, source.id)
     for s in streams:
         s["source_id"] = source.id
+        _tag_id(s, source.id, "stream_id")
+        tag_categories(s, source.id)
     return cats, streams
-
-
-def parse_epg_urls(raw: Sequence[object]) -> list[tuple[str, int, str]]:
-    """Convert JSON lists back to guide URL tuples, skipping malformed ones.
-
-    Args:
-        raw: Stored entries, each ``[url, timeout, source_id]``.
-
-    Returns:
-        epg_urls: The well-formed entries as ``(url, timeout, source_id)``.
-    """
-    epg_urls: list[tuple[str, int, str]] = []
-    for entry in raw:
-        match entry:
-            case [str() as url, int() as timeout, str() as source_id, *_]:
-                epg_urls.append((url, timeout, source_id))
-            case _:
-                pass
-    return epg_urls
 
 
 def cached_live_data() -> tuple[LiveData, float] | None:
@@ -279,11 +306,15 @@ def cached_live_data() -> tuple[LiveData, float] | None:
         data = from_plain(tree, _LiveFile)
     except ReadError:
         return None
-    return {
-        "cats": data["cats"],
-        "streams": data["streams"],
-        "epg_urls": parse_epg_urls(data.get("epg_urls", [])),
-    }, timestamp
+    # An earlier release copied each Xtream source's address and account into its
+    # streams. URLs come from the source's current settings, so a stale copy is
+    # dropped rather than kept, and so not written back to the cache.
+    for stream in data["streams"]:
+        for key in ("source_url", "source_username", "source_password"):
+            stream.pop(key, None)
+    # It cached guide URLs too (``epg_urls``), which this release neither reads nor
+    # writes: each is built from its source's settings (migrate moves playlists').
+    return {"cats": data["cats"], "streams": data["streams"]}, timestamp
 
 
 def cached_vod_data() -> tuple[VodData, float] | None:
@@ -321,7 +352,7 @@ def cached_series_data() -> tuple[SeriesData, float] | None:
 def load_all_live_data(
     *,
     ttl_seconds: float = 2 * 3600,
-) -> tuple[list[ProviderRecord], list[ProviderRecord], list[tuple[str, int, str]]]:
+) -> tuple[list[ProviderRecord], list[ProviderRecord]]:
     """Load live data with file cache and stale-while-revalidate.
 
     Args:
@@ -330,7 +361,6 @@ def load_all_live_data(
     Returns:
         cats: Live categories across sources.
         streams: Live streams across sources.
-        epg_urls: Guide URLs with request timeouts and source IDs.
     """
     _cache = get_cache()
     _cache_lock = get_cache_lock()
@@ -347,41 +377,38 @@ def load_all_live_data(
             def refresh() -> None:
                 try:
                     log.info("Refreshing live data in background")
-                    new_cats, new_streams, new_epg_urls, failed = _fetch_all_live_data()
+                    new_cats, new_streams, failed = _fetch_all_live_data()
                     if failed and not (new_cats or new_streams):
                         log.warning("Live refresh fetched nothing; keeping cached channels")
                         return
-                    epg_urls = new_epg_urls + [e for e in data["epg_urls"] if e[2] in failed]
                     save_file_cache(
                         "live_data",
                         {
                             "cats": new_cats + _kept_records(data["cats"], failed),
                             "streams": new_streams + _kept_records(data["streams"], failed),
-                            "epg_urls": epg_urls,
                         },
                     )
                     with _cache_lock:
                         _cache.pop("live_categories", None)
                         _cache.pop("live_streams", None)
-                        _cache["epg_urls"] = epg_urls
                     log.info("Live data refreshed")
                 finally:
                     _refresh_in_progress.discard("live")
 
             threading.Thread(target=refresh, daemon=True).start()
 
-        return data["cats"], data["streams"], data["epg_urls"]
+        return data["cats"], data["streams"]
 
     with _fetch_locks["live"]:
         cached = cached_live_data()
         if cached is not None:
             data, _ = cached
-            return data["cats"], data["streams"], data["epg_urls"]
+            return data["cats"], data["streams"]
         log.info("No live cache, fetching")
-        cats, streams, epg_urls, _ = _fetch_all_live_data()
+        cats, streams, _ = _fetch_all_live_data()
         if cats or streams:
-            save_file_cache("live_data", {"cats": cats, "streams": streams, "epg_urls": epg_urls})
-        return cats, streams, epg_urls
+            save_file_cache("live_data", {"cats": cats, "streams": streams})
+        return cats, streams
 
 
 def load_vod_data(
@@ -508,14 +535,6 @@ def load_series_data(
         return cats, series
 
 
-def get_first_xtream_client() -> XtreamClient | None:
-    """Get the first available Xtream client (for VOD/series)."""
-    for source in get_sources():
-        if source.type == "xtream":
-            return _make_client(source)
-    return None
-
-
 def live_ts_offered(source_id: str) -> bool:
     """Whether an Xtream source's panel serves live channels as continuous MPEG-TS.
 
@@ -542,6 +561,22 @@ def get_xtream_client_by_source(source_id: str) -> XtreamClient | None:
     return None
 
 
+def xtream_live_url(stream: ProviderRecord, ext: str = "m3u8") -> str:
+    """A cached Xtream live stream's upstream URL, from its source's current settings.
+
+    Args:
+        stream: Cached live stream, naming its source.
+        ext: Container extension.
+
+    Returns:
+        url: ``<source>/live/<user>/<password>/<id>.<ext>``; "" when the source is gone.
+    """
+    client = get_xtream_client_by_source(text_field(stream, "source_id"))
+    if client is None:
+        return ""
+    return client.build_stream_url("live", split_id(text_field(stream, "stream_id"))[1], ext)
+
+
 def get_refresh_in_progress() -> set[str]:
     """Get refresh in progress set."""
     return _refresh_in_progress
@@ -563,35 +598,33 @@ def _make_client(source: Source) -> XtreamClient:
     )
 
 
+def _tag_id(record: ProviderRecord, source_id: str, key: str) -> None:
+    """Qualify ``record``'s ``key`` id with its source; a record without one is left so."""
+    if key in record:
+        record[key] = tagged_id(source_id, text_field(record, key))
+
+
 def _kept_records(records: list[ProviderRecord], source_ids: set[str]) -> list[ProviderRecord]:
     """The ``records`` from ``source_ids``: what a refresh keeps of sources that failed."""
     return [r for r in records if r.get("source_id") in source_ids]
 
 
-def _fetch_all_live_data() -> tuple[
-    list[ProviderRecord],
-    list[ProviderRecord],
-    list[tuple[str, int, str]],
-    set[str],
-]:
+def _fetch_all_live_data() -> tuple[list[ProviderRecord], list[ProviderRecord], set[str]]:
     """Fetch live categories/streams from all sources; also name the sources that failed."""
     all_categories: list[ProviderRecord] = []
     all_streams: list[ProviderRecord] = []
-    epg_urls: list[tuple[str, int, str]] = []
     failed: set[str] = set()
 
     for source in get_sources():
         try:
-            cats, streams, epg_url, timeout = fetch_source_live_data(source, persist_epg_url=False)
+            cats, streams, _, _ = fetch_source_live_data(source)
             all_categories.extend(cats)
             all_streams.extend(streams)
-            if epg_url is not None and epg_url and source.epg_enabled:
-                epg_urls.append((epg_url, timeout, source.id))
         except Exception as e:
             failed.add(source.id)
             log.error("Error loading source %s: %s", source.name, e)
 
-    return all_categories, all_streams, epg_urls, failed
+    return all_categories, all_streams, failed
 
 
 def _fetch_vod_data() -> tuple[list[ProviderRecord], list[ProviderRecord], set[str]]:
@@ -627,8 +660,11 @@ def _fetch_series_data() -> tuple[list[ProviderRecord], list[ProviderRecord], se
             # Tag with source_id for playback and access control.
             for c in cats:
                 c["source_id"] = source.id
+                tag_categories(c, source.id)
             for s in series:
                 s["source_id"] = source.id
+                _tag_id(s, source.id, "series_id")
+                tag_categories(s, source.id)
             all_cats.extend(cats)
             all_series.extend(series)
         except Exception as e:

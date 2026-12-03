@@ -190,14 +190,15 @@ class VirtualGuide {
     this.setupDOM();
     this.bindEvents();
 
-    // Handle scroll position restoration
-    // Check if there's a saved scroll position that's beyond initial rows
+    // The guide restores its own saved position (guide.html leaves it to this):
+    // within the server-rendered rows at once, beyond them once fetched.
     const scrollKey = `guide_scroll:${this.cats}`;
     const savedScroll = sessionStorage.getItem(scrollKey);
 
     if (savedScroll && this.viewport) {
       const scrollTop = parseInt(savedScroll, 10);
       const firstVisible = this.rowAt(scrollTop);
+      if (firstVisible < this.initialRows.length) this.viewport.scrollTop = scrollTop;
 
       // If saved position is beyond initial batch, fetch first then scroll
       if (firstVisible >= this.initialRows.length) {

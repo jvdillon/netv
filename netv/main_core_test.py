@@ -43,7 +43,6 @@ from netv import (
 from netv.cache import SourceConfig
 from netv.chromecast import CastSession
 from netv.ffmpeg import commands, probe, transcode
-from netv.ffmpeg.dynamic_crop import CropTracker, Detection
 from netv.ffmpeg.transcode import TranscodeSession
 from netv.xtream import ProviderRecord
 
@@ -261,6 +260,22 @@ def test_lifespan_runs_workers_and_shuts_down(
         {"id": "e", "name": "E", "type": "epg", "url": "http://e/epg", "epg_schedule": ["12:00"]},
         {"id": "o", "name": "O", "type": "other", "url": "http://o", "epg_schedule": ["12:00"]},
         {"id": "bad", "name": "Bad", "type": "m3u", "url": "http://bad", "epg_schedule": ["12:00"]},
+        # A saved guide URL is fetched without asking the playlist; a disabled guide is not.
+        {
+            "id": "saved",
+            "name": "Saved",
+            "type": "m3u",
+            "url": "http://saved/list",
+            "epg_url": "http://saved/epg",
+            "epg_schedule": ["12:00"],
+        },
+        {
+            **_XTREAM,
+            "id": "off",
+            "url": "http://off",
+            "epg_enabled": False,
+            "epg_schedule": ["12:00"],
+        },
         {
             "id": "late",
             "name": "Late",
@@ -274,29 +289,28 @@ def test_lifespan_runs_workers_and_shuts_down(
             **cache.load_server_settings(),
             "sources": sources,
             "transcode_dir": str(transcodes),
-            "probe_live": False,
         },
     )
+    # What an earlier release stored, for the startup migrations to settle.
+    stored = json.loads(cache.SERVER_SETTINGS_FILE.read_text())
+    cache.SERVER_SETTINGS_FILE.write_text(json.dumps({**stored, "vod_order": []}))
     (transcodes / "netv_transcode_orphan").mkdir(parents=True)
     (transcodes / "netv_handoff_orphan").mkdir()
     now = noon.astimezone(timezone.utc)
     xtream_epg = "http://x/xmltv.php?username=&password="
     web.routes.update(
         {
-            "http://guide/epg": _xmltv_route("guide", "Startup", now),
             xtream_epg: _xmltv_route("xch", "X", now),
             "http://m/list": lambda: testing.FakeResponse(b'#EXTM3U url-tvg="http://m/epg"\n'),
             "http://m/epg": _xmltv_route("mch", "M", now),
             "http://e/epg": _xmltv_route("ech", "E", now),
+            "http://saved/epg": _xmltv_route("sch", "S", now),
         },
     )
     stream_url = "http://up/one.ts"
     web.routes[stream_url] = upstreams
-    stream = {"stream_id": "1", "name": "One", "source_id": "x", "direct_url": stream_url}
-    cache.save_file_cache(
-        "live_data",
-        {"cats": [], "streams": [stream], "epg_urls": [["http://guide/epg", 5, "x"]]},
-    )
+    stream = {"stream_id": "x:1", "name": "One", "source_id": "x", "direct_url": stream_url}
+    cache.save_file_cache("live_data", {"cats": [], "streams": [stream]})
     cache.save_file_cache("vod_data", {"cats": [{"category_id": "vc"}], "streams": []})
     cache.save_file_cache("series_data", {"cats": [{"category_id": "sc"}], "series": []})
     watcher = testing.FakeProcess(exit_code=None)
@@ -308,8 +322,8 @@ def test_lifespan_runs_workers_and_shuts_down(
     }
     started = time.time() - 1000
     for user, position in (("viewer", started), ("ghost", math.nan)):
-        handoff.report_watch(user, "1", position, now=started)
-        handoff.report_watch(user, "1", position, now=started + 200)
+        handoff.report_watch(user, "x:1", position, now=started)
+        handoff.report_watch(user, "x:1", position, now=started + 200)
     viewer_sessions: list[str] = []
 
     async def serve() -> None:
@@ -367,11 +381,13 @@ def test_lifespan_runs_workers_and_shuts_down(
     assert commands._sr_engine_dir == str(engines)
     assert not (transcodes / "netv_transcode_orphan").exists()
     assert not (transcodes / "netv_handoff_orphan").exists()
+    assert "vod_order" not in json.loads(cache.SERVER_SETTINGS_FILE.read_text())
     data = cache.get_cache()
     assert data.get("live_streams") == [stream]
     assert data.get("vod_categories") == [{"category_id": "vc"}]
     assert data.get("series_categories") == [{"category_id": "sc"}]
-    assert [p.title for p in epg.get_programs_in_range("guide", now, now)] == ["Startup"]
+    startup = epg.get_programs_batch([("xch", "x")], now, now)[("xch", "x")]
+    assert [p.title for p in startup] == ["X"]
     # The cleanup loop expired the idle session. The sweep recorded the channel the
     # viewer left from its session's relay, stopping that session, then hit the
     # broken watch.
@@ -381,14 +397,25 @@ def test_lifespan_runs_workers_and_shuts_down(
     assert Path(recording.command[-1]).parent.name.startswith("netv_handoff_")
     assert bytes(recording.process.stdin.written) == testing.ts_source()
     assert "Handoff sweep failed" in caplog.text
-    # Five due sources, triggered once each even though the scheduler looped twice.
+    # Seven due sources, triggered once each even though the scheduler looped twice.
     assert "IMDb index build failed" in caplog.text
-    assert len(threads.threads) == 7 + 5
-    assert sorted(web.urls[1:6]) == sorted(
-        ["http://bad", "http://e/epg", "http://m/epg", "http://m/list", xtream_epg],
+    assert len(threads.threads) == 7 + 7
+    # At startup, each guide its source's settings name, asking no playlist.
+    assert sorted(web.urls[:4]) == sorted(
+        [xtream_epg, "http://e/epg", "http://late", "http://saved/epg"],
+    )
+    assert sorted(web.urls[4:10]) == sorted(
+        [
+            "http://bad",
+            "http://e/epg",
+            "http://m/epg",
+            "http://m/list",
+            "http://saved/epg",
+            xtream_epg,
+        ],
     )
     # The recording reused the viewer's one upstream connection.
-    assert web.urls[6:] == [stream_url]
+    assert web.urls[10:] == [stream_url]
     assert not flags
     # Shutdown stopped the remaining transcode, the recorder, its upstream and the
     # cast monitor.
@@ -439,7 +466,8 @@ def test_preload_live_fills_cache_and_clears_flag(
     data = cache.get_cache()
     assert data.get("live_categories", [{}])[0]["category_name"] == "News"
     assert [s["name"] for s in data.get("live_streams", [])] == ["CNN"]
-    assert data.get("epg_urls") == [("http://m/epg", 120, "m")]
+    # The playlist's guide is kept with its source, for the guide load that follows.
+    assert m3u_module.epg_urls() == [("http://m/epg", 120, "m")]
     assert "guide_load" not in flags
 
 
@@ -451,7 +479,7 @@ def test_preload_epg_notifies_subscribers(
     del guide_db
     now = datetime.now(timezone.utc)
     web.routes["http://e/epg"] = _xmltv_route("ch", "News", now)
-    cache.get_cache()["epg_urls"] = [("http://e/epg", 5, "s")]
+    _set_sources({"id": "s", "name": "S", "type": "epg", "url": "http://e/epg"})
     queue: asyncio.Queue[str] = asyncio.Queue()
     full: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
     full.put_nowait("stale")
@@ -464,7 +492,7 @@ def test_preload_epg_notifies_subscribers(
 
 
 def test_preload_epg_logs_errors(caplog: pytest.LogCaptureFixture) -> None:
-    cache.get_cache()["epg_urls"] = [("http://e/epg", 5, "s")]
+    _set_sources({"id": "s", "name": "S", "type": "epg", "url": "http://e/epg"})
     with caplog.at_level(logging.ERROR):
         main._preload_epg()
     assert "EPG load error: Database not initialized" in caplog.text
@@ -539,7 +567,6 @@ _LIVE_FILE_CACHE: dict[str, list[dict[str, object]]] = {
     "streams": [
         {"stream_id": 1, "name": "CachedCNN", "category_ids": ["1"], "epg_channel_id": ""},
     ],
-    "epg_urls": [],
 }
 
 
@@ -692,7 +719,7 @@ def _heat_versions() -> list[ProviderRecord]:
 
 
 def _movie_links(page: str) -> list[str]:
-    return [m.group(1) for m in re.finditer(r'href="/movie/(\d+)"', page)]
+    return [m.group(1) for m in re.finditer(r'href="/movie/([^"?]+)"', page)]
 
 
 def test_one_per_title_keeps_the_earliest_added_movie_then_lowest_id() -> None:
@@ -715,19 +742,25 @@ def _house_of_cards() -> list[ProviderRecord]:
     return [
         {
             **common,
-            "series_id": 16_566,
+            "series_id": "s1:16566",
             "name": "House of Cards (US) (2013)",
             "category_id": "1",
             "last_modified": str(july),
         },
         {
             **common,
-            "series_id": 16_486,
+            "series_id": "s1:16486",
             "name": "House of Cards",
             "category_id": "2",
             "last_modified": str(october),
         },
-        {"series_id": 7, "name": "Homeland", "tmdb": "1407", "source_id": "s1", "category_id": "1"},
+        {
+            "series_id": "s1:7",
+            "name": "Homeland",
+            "tmdb": "1407",
+            "source_id": "s1",
+            "category_id": "1",
+        },
     ]
 
 
@@ -735,7 +768,7 @@ def test_one_per_title_keeps_the_most_recently_updated_series() -> None:
     # A series listing gains episodes as it updates, so the newest has the most.
     older, newer, other = _house_of_cards()
     assert main._one_per_title([older, other, newer], per_category=False) == [newer, other]
-    tie: ProviderRecord = {**newer, "series_id": 16_999}
+    tie: ProviderRecord = {**newer, "series_id": "s1:16999"}
     assert main._one_per_title([newer, tie], per_category=False) == [tie]
 
 
@@ -750,8 +783,8 @@ def test_series_show_once_in_search_and_once_per_category(api: TestClient) -> No
         ],
         series=_house_of_cards(),
     )
-    assert _series_links(api.get("/search?q=house&series=true&min_imdb=").text) == ["16486"]
-    assert _series_links(api.get("/series?category=1&sort=alpha").text) == ["7", "16566"]
+    assert _series_links(api.get("/search?q=house&series=true&min_imdb=").text) == ["s1:16486"]
+    assert _series_links(api.get("/series?category=1&sort=alpha").text) == ["s1:7", "s1:16566"]
 
 
 @pytest.mark.usefixtures("imdb_index")
@@ -762,11 +795,11 @@ def test_series_detail_offers_each_listing(api: TestClient, web: testing.FakeWeb
     # provider times out. Each still says when it changed.
     orphan: ProviderRecord = {
         **older,
-        "series_id": 17_001,
+        "series_id": "gone:17001",
         "source_id": "gone",
         "last_modified": "1",
     }
-    slow: ProviderRecord = {**older, "series_id": 17_002, "last_modified": "2"}
+    slow: ProviderRecord = {**older, "series_id": "s1:17002", "last_modified": "2"}
     cache.get_cache()["series"] = [older, newer, other, orphan, slow]
     episodes = {"1": [{"id": "1", "episode_num": 1}, {"id": "2", "episode_num": 2}]}
     for series_id, eps in (("16566", {"1": episodes["1"][:1]}), ("16486", episodes)):
@@ -774,17 +807,17 @@ def test_series_detail_offers_each_listing(api: TestClient, web: testing.FakeWeb
             testing.FakeResponse(json.dumps({"info": {"name": "HoC"}, "episodes": eps}).encode())
         )
     web.routes[_api_url("http://x", "get_series_info", series_id="17002")] = TimeoutError()
-    page = api.get("/series/16566").text
-    versions = re.findall(r'data-version="(\d+)"( aria-current="true")?>\s*([^<]*?)\s*<', page)
+    page = api.get("/series/s1:16566").text
+    versions = re.findall(r'data-version="([^"]+)"( aria-current="true")?>\s*([^<]*?)\s*<', page)
     # Newest first, as cards open it; each says when it last changed and how much it has.
     stamp = f"{datetime.fromtimestamp(2):%b %-d, %Y}"
     assert versions == [
-        ("16486", "", "Updated Oct 9, 2026 · 2 episodes"),
-        ("16566", ' aria-current="true"', "Updated Jul 30, 2026 · 1 episode"),
-        ("17002", "", f"Updated {stamp}"),
-        ("17001", "", f"Updated {datetime.fromtimestamp(1):%b %-d, %Y}"),
+        ("s1:16486", "", "Updated Oct 9, 2026 · 2 episodes"),
+        ("s1:16566", ' aria-current="true"', "Updated Jul 30, 2026 · 1 episode"),
+        ("s1:17002", "", f"Updated {stamp}"),
+        ("gone:17001", "", f"Updated {datetime.fromtimestamp(1):%b %-d, %Y}"),
     ]
-    assert 'href="/series/16486"' in page
+    assert 'href="/series/s1:16486"' in page
     credits = re.search(r'<dl id="credits".*?</dl>', page, re.DOTALL)
     assert credits is not None and ">Source<" in credits.group(0)
     # A series with one listing still says where it comes from.
@@ -792,16 +825,16 @@ def test_series_detail_offers_each_listing(api: TestClient, web: testing.FakeWeb
         b'{"info": {"name": "Homeland"}, "episodes": {}}',
     )
     assert re.findall(
-        r'data-version="(\d+)"( aria-current="true")?>',
-        api.get("/series/7").text,
+        r'data-version="([^"]+)"( aria-current="true")?>',
+        api.get("/series/s1:7").text,
     ) == [
-        ("7", ' aria-current="true"'),
+        ("s1:7", ' aria-current="true"'),
     ]
     # A series missing from the catalog has no other listings to offer.
     web.routes[_api_url("http://x", "get_series_info", series_id="999")] = testing.FakeResponse(
         b'{"info": {"name": "Gone"}, "episodes": {}}',
     )
-    assert "data-version" not in api.get("/series/999").text
+    assert "data-version" not in api.get("/series/s1:999").text
 
 
 @pytest.mark.usefixtures("imdb_index")
@@ -951,7 +984,7 @@ def _ranked_catalog() -> tuple[list[ProviderRecord], list[ProviderRecord]]:
 
 
 def _series_links(page: str) -> list[str]:
-    return [m.group(1) for m in re.finditer(r'href="/series/(\d+)"', page)]
+    return [m.group(1) for m in re.finditer(r'href="/series/([^"?]+)"', page)]
 
 
 @pytest.mark.usefixtures("guide_db")
@@ -1050,7 +1083,7 @@ def test_pages_show_one_rating_and_year_per_title(api: TestClient, web: testing.
         set(),
     )
     rated: ProviderRecord = {
-        "stream_id": 5,
+        "stream_id": "s1:5",
         "name": "Spy - 1977",
         "tmdb": 5,
         "source_id": "s1",
@@ -1058,8 +1091,8 @@ def test_pages_show_one_rating_and_year_per_title(api: TestClient, web: testing.
         "rating": "6.82",
     }
     # IMDb knows nothing of this one, so its rating and year are the provider's.
-    unrated: ProviderRecord = {**rated, "stream_id": 7, "name": "Other - 1977", "tmdb": 7}
-    show: ProviderRecord = {"series_id": 6, "name": "Show", "tmdb": 6, "source_id": "s1"}
+    unrated: ProviderRecord = {**rated, "stream_id": "s1:7", "name": "Other - 1977", "tmdb": 7}
+    show: ProviderRecord = {"series_id": "s1:6", "name": "Show", "tmdb": 6, "source_id": "s1"}
     cache.get_cache().update(live_streams=[], vod_streams=[rated, unrated], series=[show])
     for stream_id in ("5", "7"):
         info = {"info": {"name": "Spy", "rating": "6.82", "releasedate": "1977-07-07"}}
@@ -1085,15 +1118,15 @@ def test_pages_show_one_rating_and_year_per_title(api: TestClient, web: testing.
 
     # Detail pages, cards, and the player all show IMDb's rating and year.
     card = r'<span class="text-gray-400 shrink-0">([^<]*)</span><span class="text-yellow-400 shrink-0">([^<]*)<'
-    assert year_and_rating(api.get("/movie/5").text) == ["1976", "IMDb 7.0"]
+    assert year_and_rating(api.get("/movie/s1:5").text) == ["1976", "IMDb 7.0"]
     assert re.findall(card, api.get("/search?q=spy&vod=true").text) == [("1976", "IMDb 7.0")]
-    assert main._get_movie_player_info("5").channel_name == "Spy (1976)"
-    assert year_and_rating(api.get("/series/6").text) == ["2007", "IMDb 8.5"]
-    assert main._get_series_player_info("1", 6)[0].channel_name == "Show (2007)"
+    assert main._get_movie_player_info("s1:5").channel_name == "Spy (1976)"
+    assert year_and_rating(api.get("/series/s1:6").text) == ["2007", "IMDb 8.5"]
+    assert main._get_series_player_info("1", "s1:6")[0].channel_name == "Show (2007)"
     # Without IMDb's, every page shows the provider's.
-    assert year_and_rating(api.get("/movie/7").text) == ["1977", "★ 6.8"]
+    assert year_and_rating(api.get("/movie/s1:7").text) == ["1977", "★ 6.8"]
     assert re.findall(card, api.get("/search?q=other&vod=true").text) == [("1977", "★ 6.8")]
-    assert main._get_movie_player_info("7").channel_name == "Spy (1977)"
+    assert main._get_movie_player_info("s1:7").channel_name == "Spy (1977)"
 
 
 @pytest.mark.usefixtures("imdb_index")
@@ -1103,20 +1136,20 @@ def test_detail_pages_and_favorites_use_the_cards_name_and_poster(
 ) -> None:
     _set_sources(_XTREAM)
     film: ProviderRecord = {
-        "stream_id": 5,
+        "stream_id": "s1:5",
         "name": "Film - 1999",
         "source_id": "s1",
         "stream_icon": "http://img/film-small.jpg",
     }
     show: ProviderRecord = {
-        "series_id": 6,
+        "series_id": "s1:6",
         "name": "Show (2007)",
         "source_id": "s1",
         "cover": "http://img/show-small.jpg",
     }
     # Catalog records without a poster, whose provider details have one.
-    bare_film: ProviderRecord = {"stream_id": 7, "name": "Bare - 1999", "source_id": "s1"}
-    bare_show: ProviderRecord = {"series_id": 8, "name": "Plain Series", "source_id": "s1"}
+    bare_film: ProviderRecord = {"stream_id": "s1:7", "name": "Bare - 1999", "source_id": "s1"}
+    bare_show: ProviderRecord = {"series_id": "s1:8", "name": "Plain Series", "source_id": "s1"}
     cache.get_cache().update(
         live_streams=[],
         vod_streams=[film, bare_film],
@@ -1152,14 +1185,14 @@ def test_detail_pages_and_favorites_use_the_cards_name_and_poster(
     # The detail page, and so a favorite starred there, shows what the card shows.
     film_card, show_card = card("movie", "film"), card("series", "show")
     # Names lose their year suffix; pages show the year on its own.
-    assert detail("/movie/5") == film_card and film_card[0] == "Film"
+    assert detail("/movie/s1:5") == film_card and film_card[0] == "Film"
     assert "film-small.jpg" in film_card[1]
-    assert detail("/series/6") == show_card and show_card[0] == "Show"
+    assert detail("/series/s1:6") == show_card and show_card[0] == "Show"
     assert "show-small.jpg" in show_card[1]
     # The provider's poster fills in one the catalog lacks.
-    bare_name, bare_cover = detail("/movie/7")
+    bare_name, bare_cover = detail("/movie/s1:7")
     assert bare_name == "Bare" and "big-7.jpg" in bare_cover
-    bare_name, bare_cover = detail("/series/8")
+    bare_name, bare_cover = detail("/series/s1:8")
     assert bare_name == "Plain Series" and "big-8.jpg" in bare_cover
 
 
@@ -1170,14 +1203,14 @@ def test_search_and_detail_pages_scroll_whole(
 ) -> None:
     _set_sources(_XTREAM)
     cache.get_cache().update(
-        vod_streams=[{"stream_id": 7, "name": "Film", "source_id": "s1"}],
-        series=[{"series_id": 5, "name": "Show", "source_id": "s1"}],
+        vod_streams=[{"stream_id": "s1:7", "name": "Film", "source_id": "s1"}],
+        series=[{"series_id": "s1:5", "name": "Show", "source_id": "s1"}],
     )
     web.routes[_api_url("http://x", "get_vod_info", vod_id="7")] = TimeoutError()
     web.routes[_api_url("http://x", "get_series_info", series_id="5")] = testing.FakeResponse(
         b'{"info": {"name": "Show"}, "episodes": {}}',
     )
-    for path in ("/search", "/movie/7", "/series/5"):
+    for path in ("/search", "/movie/s1:7", "/series/s1:5"):
         page = api.get(path).text
         outer = re.search(r'<main[^>]*>\s*<div class="([^"]*)"', page)
         assert outer is not None, path
@@ -1438,14 +1471,14 @@ def test_series_pages_name_the_network(api: TestClient, web: testing.FakeWeb) ->
     cache.get_cache().update(
         series=[
             {
-                "series_id": 5,
+                "series_id": "s1:5",
                 "name": "Game of Thrones",
                 "tmdb": 5,
                 "source_id": "s1",
                 "genre": "Drama / Sci-Fi & Fantasy, Action",
                 "cover": "http://img/got.jpg",
             },
-            {"series_id": 6, "name": "Unaired", "tmdb": 6, "source_id": "s1"},
+            {"series_id": "s1:6", "name": "Unaired", "tmdb": 6, "source_id": "s1"},
         ],
     )
     episodes = b'{"1": [{"id": "11", "episode_num": 1, "title": "Pilot"}]}'
@@ -1453,12 +1486,12 @@ def test_series_pages_name_the_network(api: TestClient, web: testing.FakeWeb) ->
         web.routes[_api_url("http://x", "get_series_info", series_id=series_id)] = (
             testing.FakeResponse(b'{"info": {"name": "Show"}, "episodes": ' + episodes + b"}")
         )
-    page = api.get("/series/5").text
+    page = api.get("/series/s1:5").text
     assert re.search(r"<dt[^>]*>Network</dt>", page)
     _assert_header_resizes_smoothly(page)
     # The first episode takes focus without the browser's autofocus, which scrolled
     # the page past the title to show it.
-    first = re.search(rf'<a href="{main._play_path("series", "11", series_id=5)}"[^>]*>', page)
+    first = re.search(rf'<a href="{main._play_path("series", "11", series_id="s1:5")}"[^>]*>', page)
     assert first is not None
     assert "data-initial-focus" in first.group(0) and "autofocus" not in first.group(0)
     assert 'href="/search?q=network%3A%22HBO%22"' in page
@@ -1469,12 +1502,12 @@ def test_series_pages_name_the_network(api: TestClient, web: testing.FakeWeb) ->
     named = [html.unescape(n) for n in re.findall(r">([^<]+)</a>", genre.group(1))]
     assert named == ["Drama", "Sci-Fi & Fantasy", "Action"]
     # Each finds the series, as every credit's link does.
-    assert 'data-series-id="5"' in api.get("/search?q=genre%3A%22Sci-Fi%20%26%20Fantasy%22").text
+    assert 'data-series-id="s1:5"' in api.get("/search?q=genre%3A%22Sci-Fi%20%26%20Fantasy%22").text
     assert "Drama / Sci-Fi" not in page
     assert 'href="/search?q=country%3A%22United%20States%22"' in page
     assert 'href="/search?q=language%3A%22English%22"' in page
     # Without credits, only where it comes from.
-    assert re.findall(r"<dt[^>]*>(\w+)</dt>", api.get("/series/6").text) == ["Source"]
+    assert re.findall(r"<dt[^>]*>(\w+)</dt>", api.get("/series/s1:6").text) == ["Source"]
 
 
 @pytest.mark.usefixtures("imdb_index")
@@ -1558,9 +1591,8 @@ def test_every_page_draws_a_title_with_one_card(api: TestClient) -> None:
         "series": {"2": {"name": "Hshow", "cover": ""}},
     }
     cache.save_user_settings("testuser", settings)
-    server = cache.load_server_settings()
-    server["vod_order"] = ["9", "1"]
-    cache.save_server_settings(server)
+    order = {"kind": "movies", "order": ["9", "1"]}
+    assert api.post("/api/favorites/order", json=order).json() == {"status": "ok"}
 
     def card(page: str, noun: str, item_id: int) -> str:
         found = re.search(
@@ -1611,6 +1643,26 @@ def test_every_page_draws_a_title_with_one_card(api: TestClient) -> None:
     favorites = api.get("/api/vod/favorites").text
     assert re.findall(r'data-movie-id="(\d+)"', favorites) == ["9", "1"]
     assert 'data-movie-name="Gone" data-movie-cover=""' in card(favorites, "movie", 9)
+
+
+def test_any_user_orders_only_their_own_favorites(api: TestClient) -> None:
+    auth.create_user("viewer", "password1")
+    for username in ("testuser", "viewer"):
+        settings = cache.load_user_settings(username)
+        settings["favorites"]["movies"] = {"1": "A", "2": "B", "3": "C"}
+        cache.save_user_settings(username, settings)
+
+    # Ids no longer favorites are skipped; favorites the order omits keep their place after.
+    order = {"kind": "movies", "order": ["3", "gone", "1"]}
+    assert _client("viewer").post("/api/favorites/order", json=order).status_code == 200
+
+    def movies(username: str) -> list[str]:
+        return list(cache.load_user_settings(username)["favorites"]["movies"])
+
+    assert movies("viewer") == ["3", "1", "2"]
+    assert movies("testuser") == ["1", "2", "3"]
+    for bad in (b'{"kind": "live", "order": []}', b"x" * (64 * 1024 + 1)):
+        assert api.post("/api/favorites/order", content=bad).status_code == 400
 
 
 @pytest.mark.usefixtures("imdb_index")
@@ -1772,19 +1824,19 @@ def test_series_page_applies_filter_category_and_sorts(api: TestClient) -> None:
 
 def test_series_detail_restricted(api: TestClient) -> None:
     auth.set_user_limits("testuser", None, ["series:s1"])
-    cache.get_cache()["series"] = [{"series_id": 5, "source_id": "s1"}]
-    assert api.get("/series/5").status_code == 403
+    cache.get_cache()["series"] = [{"series_id": "s1:5", "source_id": "s1"}]
+    assert api.get("/series/s1:5").status_code == 403
 
 
 def test_series_detail_without_xtream_source(api: TestClient) -> None:
     cache.get_cache()["series"] = []
-    assert api.get("/series/5").status_code == 404
+    assert api.get("/series/s1:5").status_code == 404
 
 
 def test_series_detail_provider_error(api: TestClient, web: testing.FakeWeb) -> None:
-    _set_sources({**_XTREAM, "id": "other"})
-    cache.get_cache()["series"] = [{"series_id": 5, "source_id": "s1"}]
-    resp = api.get("/series/5")
+    _set_sources(_XTREAM)
+    cache.get_cache()["series"] = [{"series_id": "s1:5", "source_id": "s1"}]
+    resp = api.get("/series/s1:5")
     assert resp.status_code == 502
     assert "Failed to load series info" in resp.text
     assert web.urls == [_api_url("http://x", "get_series_info", series_id="5")]
@@ -1794,7 +1846,7 @@ def test_series_detail_provider_error(api: TestClient, web: testing.FakeWeb) -> 
 def test_series_detail_cleans_episode_metadata(api: TestClient, web: testing.FakeWeb) -> None:
     imdb.init()
     _set_sources(_XTREAM)
-    cache.get_cache()["series"] = [{"series_id": 5, "source_id": "s1", "tmdb": "77"}]
+    cache.get_cache()["series"] = [{"series_id": "s1:5", "source_id": "s1", "tmdb": "77"}]
     cache.save_file_cache("series_info_s1_5", {"info": {"name": "Stale"}, "episodes": {}})
     series = {
         "info": {
@@ -1820,7 +1872,7 @@ def test_series_detail_cleans_episode_metadata(api: TestClient, web: testing.Fak
     web.routes[_api_url("http://x", "get_series_info", series_id="5")] = testing.FakeResponse(
         json.dumps(series).encode(),
     )
-    resp = api.get("/series/5?refresh=true")
+    resp = api.get("/series/s1:5?refresh=true")
     assert resp.status_code == 200
     # A refresh bypasses the cached copy and replaces it under the source's key.
     stored = cache.load_file_cache("series_info_s1_5")
@@ -1896,8 +1948,8 @@ def test_detail_pages_embed_the_trailer_paused(
 ) -> None:
     _set_sources(_XTREAM)
     cache.get_cache().update(
-        vod_streams=[{"stream_id": 7, "name": "Film", "source_id": "s1"}],
-        series=[{"series_id": 5, "name": "Show", "source_id": "s1"}],
+        vod_streams=[{"stream_id": "s1:7", "name": "Film", "source_id": "s1"}],
+        series=[{"series_id": "s1:5", "name": "Show", "source_id": "s1"}],
     )
     web.routes[_api_url("http://x", "get_vod_info", vod_id="7")] = testing.FakeResponse(
         json.dumps({"info": {"name": "Film", "youtube_trailer": trailer}}).encode(),
@@ -1906,7 +1958,7 @@ def test_detail_pages_embed_the_trailer_paused(
     web.routes[_api_url("http://x", "get_series_info", series_id="5")] = testing.FakeResponse(
         json.dumps(series).encode(),
     )
-    for path in ("/movie/7", "/series/5"):
+    for path in ("/movie/s1:7", "/series/s1:5"):
         page = api.get(path).text
         frames = re.findall(r"<iframe[^>]*>", page)
         if video is None:
@@ -1928,14 +1980,14 @@ def test_detail_pages_embed_the_trailer_paused(
         ]
         assert page.index("<!-- end header -->") < page.index("<iframe"), path
     # The Favorite button keeps one label, so toggling it never resizes the row.
-    for path in ("/movie/7", "/series/5"):
+    for path in ("/movie/s1:7", "/series/s1:5"):
         page = api.get(path).text
         assert re.search(r'id="fav-btn"[^>]*>\s*☆ Favorite\s*<', page), path
         assert "isFav ? '★ Favorite' : '☆ Favorite'" in page, path
     # Title, then its year, rating and length, then Play and Favorite, then the rest:
     # the buttons no longer split a title from its facts.
-    movie_play = f'href="{main._play_path("movie", "7")}"'
-    for path, first in (("/movie/7", movie_play), ("/series/5", 'href="?refresh=1"')):
+    movie_play = f'href="{main._play_path("movie", "s1:7")}"'
+    for path, first in (("/movie/s1:7", movie_play), ("/series/s1:5", 'href="?refresh=1"')):
         page = api.get(path).text
         facts = page.index('<div class="flex gap-4 text-gray-400')
         assert page.index("</h2>") < facts < page.index(first) < page.index('id="fav-btn"'), path
@@ -1963,7 +2015,7 @@ def test_series_detail_shows_the_average_episode_length(
     shown: str | None,
 ) -> None:
     _set_sources(_XTREAM)
-    cache.get_cache()["series"] = [{"series_id": 5, "name": "Show", "source_id": "s1"}]
+    cache.get_cache()["series"] = [{"series_id": "s1:5", "name": "Show", "source_id": "s1"}]
     episodes = [
         {"id": str(i), "episode_num": i, "info": {} if d is None else {"duration_secs": d}}
         for i, d in enumerate(durations, 1)
@@ -1972,14 +2024,14 @@ def test_series_detail_shows_the_average_episode_length(
     web.routes[_api_url("http://x", "get_series_info", series_id="5")] = testing.FakeResponse(
         json.dumps(series).encode(),
     )
-    lengths = re.findall(r"<span>([^<]*min/ep)</span>", api.get("/series/5").text)
+    lengths = re.findall(r"<span>([^<]*min/ep)</span>", api.get("/series/s1:5").text)
     assert lengths == ([] if shown is None else [shown])
 
 
 @pytest.mark.usefixtures("imdb_index")
 def test_series_with_listed_seasons_plays_and_shows(api: TestClient, web: testing.FakeWeb) -> None:
     _set_sources(_XTREAM)
-    cache.get_cache()["series"] = [{"series_id": 5, "name": "Columbo", "source_id": "s1"}]
+    cache.get_cache()["series"] = [{"series_id": "s1:5", "name": "Columbo", "source_id": "s1"}]
     series = json_loads(
         json.dumps(
             {
@@ -1995,12 +2047,12 @@ def test_series_with_listed_seasons_plays_and_shows(api: TestClient, web: testin
     web.routes[_api_url("http://x", "get_series_info", series_id="5")] = testing.FakeResponse(
         json.dumps(series).encode(),
     )
-    page = api.get("/series/5")
+    page = api.get("/series/s1:5")
     assert page.status_code == 200
     assert re.findall(r"Season (\d+)", page.text) == ["1", "2"]
     assert ">Murder by the Book<" in page.text and ">Etude in Black<" in page.text
-    _, next_url = main._get_series_player_info("11", 5)
-    assert next_url == main._play_path("series", "21", series_id=5)
+    _, next_url = main._get_series_player_info("11", "s1:5")
+    assert next_url == main._play_path("series", "21", series_id="s1:5")
     assert main._episode_labels(series) == {
         11: "S01E01 Murder by the Book",
         21: "S02E01 Etude in Black",
@@ -2008,21 +2060,21 @@ def test_series_with_listed_seasons_plays_and_shows(api: TestClient, web: testin
 
 
 def test_movie_detail_loads_vod_and_restricts(api: TestClient) -> None:
-    movie = {"stream_id": 7, "name": "Film", "source_id": "s1"}
+    movie = {"stream_id": "s1:7", "name": "Film", "source_id": "s1"}
     cache.save_file_cache("vod_data", {"cats": [], "streams": [movie]})
     auth.set_user_limits("testuser", None, ["movies:s1"])
-    assert api.get("/movie/7").status_code == 403
+    assert api.get("/movie/s1:7").status_code == 403
     assert cache.get_cache().get("vod_streams") == [movie]
 
 
 @pytest.mark.usefixtures("guide_db")
 def test_movie_detail_tolerates_provider_error(api: TestClient, web: testing.FakeWeb) -> None:
     imdb.init()
-    _set_sources({**_XTREAM, "id": "other"})
+    _set_sources(_XTREAM)
     url = _api_url("http://x", "get_vod_info", vod_id="7")
     web.routes[url] = TimeoutError()
-    cache.get_cache()["vod_streams"] = [{"stream_id": 7, "name": "Film", "source_id": "s1"}]
-    resp = api.get("/movie/7")
+    cache.get_cache()["vod_streams"] = [{"stream_id": "s1:7", "name": "Film", "source_id": "s1"}]
+    resp = api.get("/movie/s1:7")
     assert resp.status_code == 200
     assert "Film" in resp.text
     assert web.urls == [url]
@@ -2033,7 +2085,7 @@ def test_movie_detail_merges_provider_info(api: TestClient, web: testing.FakeWeb
     imdb.init()
     _set_sources(_XTREAM)
     movie: ProviderRecord = {
-        "stream_id": 7,
+        "stream_id": "s1:7",
         "name": "Film",
         "source_id": "s1",
         "tmdb": 55,
@@ -2056,7 +2108,7 @@ def test_movie_detail_merges_provider_info(api: TestClient, web: testing.FakeWeb
     web.routes[_api_url("http://x", "get_vod_info", vod_id="7")] = testing.FakeResponse(
         json.dumps(info).encode(),
     )
-    resp = api.get("/movie/7")
+    resp = api.get("/movie/s1:7")
     assert resp.status_code == 200
     stored = cache.load_file_cache("vod_info_s1_7")
     assert stored is not None and stored[0] == info
@@ -2079,7 +2131,7 @@ def test_movie_detail_merges_provider_info(api: TestClient, web: testing.FakeWeb
     assert imdb.matching_keys(lambda name: name == "Bé & Co") == {"movies:tmdb:55"}
     # Following a name's link finds the movie it was clicked on.
     for q, _ in people:
-        assert _movie_links(api.get(f"/search?q={q}&vod=true").text) == ["7"]
+        assert _movie_links(api.get(f"/search?q={q}&vod=true").text) == ["s1:7"]
 
 
 # =============================================================================
@@ -2090,10 +2142,10 @@ def test_movie_detail_merges_provider_info(api: TestClient, web: testing.FakeWeb
 def test_player_movie_resumes_watch_position(api: TestClient, web: testing.FakeWeb) -> None:
     del web
     _set_sources(_XTREAM)
-    cache.get_cache()["vod_streams"] = [{"stream_id": 9, "name": "Film", "source_id": "s1"}]
+    cache.get_cache()["vod_streams"] = [{"stream_id": "s1:9", "name": "Film", "source_id": "s1"}]
     cache.save_watch_position("testuser", "http://x/movie/u/p/9.mkv", 42.5, 100.0)
     auth.set_user_limits("testuser", None, ["cat:other"])
-    resp = api.get(main._play_path("movie", "9"))
+    resp = api.get(main._play_path("movie", "s1:9"))
     assert resp.status_code == 200
     assert testing.played_url(resp.text) == "http://x/movie/u/p/9.mkv"
     assert "/u/p/" not in resp.text
@@ -2103,7 +2155,7 @@ def test_player_movie_resumes_watch_position(api: TestClient, web: testing.FakeW
 @pytest.mark.usefixtures("imdb_index")
 def test_player_series_strips_year_from_name(api: TestClient, web: testing.FakeWeb) -> None:
     _set_sources(_XTREAM)
-    cache.get_cache()["series"] = [{"series_id": 5, "source_id": "s1"}]
+    cache.get_cache()["series"] = [{"series_id": "s1:5", "source_id": "s1"}]
     web.routes[_api_url("http://x", "get_series_info", series_id="5")] = testing.FakeResponse(
         json.dumps(
             {
@@ -2123,20 +2175,21 @@ def test_player_series_strips_year_from_name(api: TestClient, web: testing.FakeW
         ).encode(),
     )
     auth.set_user_limits("testuser", None, ["movies:s1"])
-    resp = api.get(main._play_path("series", "11", series_id=5))
+    resp = api.get(main._play_path("series", "11", series_id="s1:5"))
     assert resp.status_code == 200
     assert testing.played_url(resp.text) == "http://x/series/u/p/11.mkv"
     assert 'seriesName: "Great Show"' in resp.text
-    assert f'nextEpisodeUrl: "{main._play_path("series", "12", series_id=5)}"' in resp.text
+    assert f'nextEpisodeUrl: "{main._play_path("series", "12", series_id="s1:5")}"' in resp.text
 
 
 @pytest.mark.parametrize(
     ("old", "kind", "stream_id", "series_id", "query"),
     [
-        ("/play/live/ota:v2.1", "live", "ota:v2.1", 0, ""),
-        ("/play/live/7?start=60&handoff=h1", "live", "7", 0, "?start=60&handoff=h1"),
-        ("/play/movie/9?ext=mp4", "movie", "9", 0, ""),
-        ("/play/series/11?series_id=5&ext=mkv", "series", "11", 5, ""),
+        ("/play/live/ota:v2.1", "live", "ota:v2.1", "", ""),
+        ("/play/live/7?start=60&handoff=h1", "live", "7", "", "?start=60&handoff=h1"),
+        # Without an Xtream source an id has no source to name.
+        ("/play/movie/9?ext=mp4", "movie", "9", "", ""),
+        ("/play/series/11?series_id=5&ext=mkv", "series", "11", "5", ""),
     ],
 )
 def test_an_old_player_link_moves_to_its_one_segment_path(
@@ -2144,7 +2197,7 @@ def test_an_old_player_link_moves_to_its_one_segment_path(
     old: str,
     kind: transcode.ContentType,
     stream_id: str,
-    series_id: int,
+    series_id: str,
     query: str,
 ) -> None:
     resp = api.get(old, follow_redirects=False)
@@ -2202,9 +2255,10 @@ def _tuner_status(web: testing.FakeWeb, busy: int) -> None:
 
 
 def _ota_channel(category: str = "") -> str:
+    # Guides off: the pretune requests are the only fetches these tests expect.
     _set_sources(
         {"id": "t", "name": "Tuner", "type": "m3u", "url": "http://192.168.1.24/lineup.m3u"},
-        _XTREAM,
+        {**_XTREAM, "epg_enabled": False},
     )
     cache.get_cache()["live_streams"] = [
         {
@@ -2384,6 +2438,31 @@ def test_player_enforces_group_restrictions(
     assert api.get(path).status_code == 403
 
 
+@pytest.mark.parametrize(
+    ("path", "group"),
+    [("/play/movie/1", "movies:s1"), ("/play/series/1?series_id=7", "series:s1")],
+)
+def test_a_title_the_catalog_lacks_is_restricted_by_the_source_serving_it(
+    api: TestClient,
+    guide_db: None,
+    web: testing.FakeWeb,
+    path: str,
+    group: str,
+) -> None:
+    """The first Xtream source serves it, so that source's restrictions and limits apply."""
+    del guide_db, web
+    _set_sources(_XTREAM)
+    cache.get_cache().update(vod_streams=[], series=[])
+    auth.set_user_limits("testuser", None, [group])
+    assert api.get(path).status_code == 403
+    auth.set_user_limits("testuser", None, [])
+    ref = re.search(r'streamRef: "([^"]+)"', api.get(path).text)
+    assert ref is not None
+    target = auth.stream_ref_target(ref[1])
+    assert target is not None
+    assert target.source_id == "s1"
+
+
 def test_player_live_playlist_stream_transcodes_with_source_and_guide(
     api: TestClient,
     guide_db: None,
@@ -2436,7 +2515,7 @@ def test_player_plays_a_home_lineup_s_tuner_on_the_home_network(
     assert resp.status_code == 200
     ref = re.search(r'streamRef: "([^"]+)"', resp.text)
     assert ref is not None
-    assert auth.stream_ref_target(ref[1]) == ("testuser", tuner, True)
+    assert auth.stream_ref_target(ref[1]) == ("testuser", tuner, True, "t")
 
 
 def test_player_missing_stream(api: TestClient, guide_db: None) -> None:
@@ -2467,7 +2546,7 @@ def test_search_loads_data_and_applies_filters(api: TestClient) -> None:
         {"series_id": 5, "name": "News Show", "category_id": "1"},
         {"series_id": 6, "name": "News Serial", "category_id": "2"},
     ]
-    cache.save_file_cache("live_data", {"cats": [], "streams": live, "epg_urls": []})
+    cache.save_file_cache("live_data", {"cats": [], "streams": live})
     cache.save_file_cache("vod_data", {"cats": [], "streams": vod})
     cache.save_file_cache("series_data", {"cats": [], "series": series})
     settings = cache.load_user_settings("testuser")
@@ -2502,10 +2581,10 @@ def test_movie_detail_offers_each_version(api: TestClient, web: testing.FakeWeb)
     may = int(datetime(2026, 5, 4, 12, tzinfo=timezone.utc).timestamp())
     common: ProviderRecord = {"name": "Heat - 1995", "tmdb": 949, "source_id": "s1"}
     cache.get_cache()["vod_streams"] = [
-        {**common, "stream_id": 1, "added": str(may), "container_extension": "mkv"},
-        {**common, "stream_id": 2, "added": str(june), "container_extension": "mp4"},
-        {**common, "stream_id": 3, "added": str(june + 1), "source_id": "hidden"},
-        {"stream_id": 4, "name": "Ronin - 1998", "tmdb": 8195, "source_id": "s1"},
+        {**common, "stream_id": "s1:1", "added": str(may), "container_extension": "mkv"},
+        {**common, "stream_id": "s1:2", "added": str(june), "container_extension": "mp4"},
+        {**common, "stream_id": "hidden:3", "added": str(june + 1), "source_id": "hidden"},
+        {"stream_id": "s1:4", "name": "Ronin - 1998", "tmdb": 8195, "source_id": "s1"},
     ]
     auth.set_user_limits("testuser", None, ["movies:hidden"])
     info = {"info": {"bitrate": 10_750, "duration": "01:38:47"}}
@@ -2514,54 +2593,27 @@ def test_movie_detail_offers_each_version(api: TestClient, web: testing.FakeWeb)
     )
     web.routes[_api_url("http://x", "get_vod_info", vod_id="2")] = TimeoutError()
 
-    page = api.get("/movie/1").text
+    page = api.get("/movie/s1:1").text
 
     # Oldest first, as cards open it; the one on show is marked; a version the user may
     # not see is left out; one whose details fail to load shows what the catalog says.
-    versions = re.findall(r'data-version="(\d+)"( aria-current="true")?>\s*([^<]*?)\s*<', page)
+    versions = re.findall(r'data-version="([^"]+)"( aria-current="true")?>\s*([^<]*?)\s*<', page)
     assert versions == [
-        ("1", ' aria-current="true"', "Added May 4, 2026 · MKV · 10.8 Mbps · 01:38:47"),
-        ("2", "", "Added Jun 10, 2026 · MP4"),
+        ("s1:1", ' aria-current="true"', "Added May 4, 2026 · MKV · 10.8 Mbps · 01:38:47"),
+        ("s1:2", "", "Added Jun 10, 2026 · MP4"),
     ]
-    assert main._play_path("movie", "1") in page
+    assert main._play_path("movie", "s1:1") in page
     assert sorted(web.urls) == sorted(
         _api_url("http://x", "get_vod_info", vod_id=v) for v in ("1", "2")
     )
     # Sources are a row of the credits table, there for a movie with one as well.
     credits = re.search(r'<dl id="credits".*?</dl>', page, re.DOTALL)
     assert credits is not None and ">Source<" in credits.group(0)
-    assert 'data-version="1"' in credits.group(0)
-    lone = api.get("/movie/4").text
-    assert re.findall(r'data-version="(\d+)"( aria-current="true")?>', lone) == [
-        ("4", ' aria-current="true"'),
+    assert 'data-version="s1:1"' in credits.group(0)
+    lone = api.get("/movie/s1:4").text
+    assert re.findall(r'data-version="([^"]+)"( aria-current="true")?>', lone) == [
+        ("s1:4", ' aria-current="true"'),
     ]
-
-
-def test_stream_redirect_without_xtream(api: TestClient) -> None:
-    assert api.get("/stream/movie/1").status_code == 404
-
-
-def test_stream_redirect_hidden_source(api: TestClient) -> None:
-    del api
-    _set_sources({**_XTREAM, "users": ["someone"]})
-    auth.create_user("viewer", "password1")
-    assert _client("viewer").get("/stream/movie/1").status_code == 403
-
-
-@pytest.mark.parametrize(("server", "home"), [("http://up", False), ("http://192.168.1.9", True)])
-def test_stream_redirect_goes_through_the_server(api: TestClient, server: str, home: bool) -> None:
-    _set_sources({**_XTREAM, "url": server})
-    resp = api.get("/stream/movie/1?ext=mkv", follow_redirects=False)
-    assert resp.status_code == 302
-    # Never to the provider: its URL carries the provider's account and password.
-    location = resp.headers["location"]
-    assert location.startswith("/direct/") and location.endswith("/stream.mkv")
-    # A panel an admin set up on the home network may be reached there.
-    assert auth.stream_ref_target(location.split("/")[2]) == (
-        "testuser",
-        f"{server}/movie/u/p/1.mkv",
-        home,
-    )
 
 
 def _direct(owner: str, url: str, source_id: str = "") -> str:
@@ -2618,7 +2670,7 @@ def test_direct_play_rewrites_playlists_to_point_back_through_the_server(
         headers={"Content-Type": "application/vnd.apple.mpegurl"},
         url="http://edge/tok/1.m3u8",
     )
-    resp = TestClient(main.app).get(_direct("testuser", url))
+    resp = TestClient(main.app).get(_direct("testuser", url, "s1"))
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "application/vnd.apple.mpegurl"
     text = resp.text
@@ -2627,10 +2679,11 @@ def test_direct_play_rewrites_playlists_to_point_back_through_the_server(
     key = re.search(r'URI="([^"]+)"', text)
     assert key is not None
     targets = [auth.stream_ref_target(e.split("/")[2]) for e in [key.group(1), *entries]]
+    # Each entry keeps the playlist's source, whose access and limits follow it.
     assert targets == [
-        ("testuser", "http://edge/tok/key.bin", False),
-        ("testuser", "http://edge/tok/seg1.ts", False),
-        ("testuser", "http://cdn/u/p/seg2.ts", False),
+        ("testuser", "http://edge/tok/key.bin", False, "s1"),
+        ("testuser", "http://edge/tok/seg1.ts", False, "s1"),
+        ("testuser", "http://cdn/u/p/seg2.ts", False, "s1"),
     ]
     assert text.startswith("#EXTM3U\n") and "#EXTINF:6," in text
 
@@ -2748,15 +2801,14 @@ def _limited_source(tmp_path: Path) -> None:
                 {"id": "s1", "name": "S", "type": "m3u", "url": "http://up", "max_streams": 3},
             ],
             "transcode_dir": str(tmp_path / "transcodes"),
-            "probe_live": False,
         },
     )
     auth.set_user_limits("testuser", {"s1": 2}, None)
 
 
-def _start(url: str, **params: str) -> dict[str, str]:
+def _start(url: str, *, source_id: str = "", **params: str) -> dict[str, str]:
     """Query for /transcode/start with the ref a player page gives ``testuser``."""
-    return {"ref": auth.stream_ref("testuser", url), **params}
+    return {"ref": auth.stream_ref("testuser", url, source_id=source_id), **params}
 
 
 def test_transcode_start_enforces_source_limit(
@@ -2775,6 +2827,33 @@ def test_transcode_start_enforces_source_limit(
     assert resp.json() == {"detail": "Source at capacity (3 streams)"}
     assert set(sessions) == {"a", "b", "c"}
     assert launcher.launches == []
+
+
+def test_a_streams_source_comes_from_its_link_not_the_request(
+    api: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sessions: dict[str, TranscodeSession],
+) -> None:
+    """A request naming no source, or another, cannot slip past the source's limit."""
+    _limited_source(tmp_path)
+    for name in ("a", "b", "c"):
+        sessions[name] = _session(tmp_path / name, username="other", source_id="s1")
+    launcher = testing.ProcessLauncher()
+    testing.install_launcher(monkeypatch, launcher, transcode)
+    ref = auth.stream_ref("testuser", "http://up/l", source_id="s1")
+    for claimed in ("", "elsewhere"):
+        resp = api.get("/transcode/start", params={"ref": ref, "source_id": claimed})
+        assert resp.status_code == 429
+    assert launcher.launches == []
+
+
+def test_no_client_names_a_streams_source() -> None:
+    """The ref carries the source: the route takes none, and no page hands one out."""
+    start = main.app.openapi()["paths"]["/transcode/start"]["get"]
+    assert "source_id" not in {param["name"] for param in start["parameters"]}
+    template = (Path(main.__file__).parent / "templates" / "player.html").read_text()
+    assert "sourceId" not in template
 
 
 def test_transcode_start_rotates_users_oldest_stream(
@@ -2813,32 +2892,23 @@ def test_transcode_seek_and_progress(
     api: TestClient,
     tmp_path: Path,
     sessions: dict[str, TranscodeSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sessions["abc"] = _session(tmp_path / "abc", is_vod=True)
-    sessions["abc"]["process"] = testing.FakeProcess(exit_code=None)
-    for segment in ("seg003.ts", "seg004.ts"):
-        (tmp_path / "abc" / segment).write_bytes(b"\x47" * 1_001)
-    seek = api.get("/transcode/seek/abc?time=10")
+    seeks: list[tuple[str, float]] = []
+
+    async def seek_transcode(session_id: str, seek_time: float) -> transcode.SeekResponse:
+        seeks.append((session_id, seek_time))
+        return {"ok": True, "time": seek_time}
+
+    monkeypatch.setattr(transcode, "seek_transcode", seek_transcode)
+    (tmp_path / "abc" / "stream.m3u8").write_text(
+        "#EXTM3U\n#EXTINF:4.004,\nseg003.ts\n#EXTINF:2.002,\nseg004.ts\n",
+    )
+    assert api.get("/transcode/seek/abc?time=10").json() == {"ok": True, "time": 10.0}
+    assert seeks == [("abc", 10.0)]
     progress = api.get("/transcode/progress/abc")
-    assert seek.json() == {"session_id": "abc", "playlist": "/transcode/abc/stream.m3u8"}
-    assert sessions["abc"].get("seek_offset") == 10.0
-    assert progress.json() == {"segment_count": 2, "duration": 6.0}
-
-
-def test_transcode_crop_reports_the_picture_area(
-    api: TestClient,
-    tmp_path: Path,
-    sessions: dict[str, TranscodeSession],
-) -> None:
-    sessions["abc"] = _session(tmp_path / "abc", is_vod=True)
-    assert api.get("/transcode/crop/abc").json() == {"crop": None}
-    tracker = CropTracker(width=1920, height=1080)
-    for pts in range(3):
-        tracker.feed(Detection(x=0, y=140, w=1920, h=800, pts=pts))
-    sessions["abc"]["crop_tracker"] = tracker
-    assert api.get("/transcode/crop/abc").json() == {
-        "crop": {"left": 0.0, "top": 0.1296, "width": 1.0, "height": 0.7407},
-    }
+    assert progress.json() == {"segment_count": 2, "duration": pytest.approx(6.006)}
 
 
 def test_a_stranger_cannot_seek_follow_or_stop_a_session(
@@ -2855,13 +2925,12 @@ def test_a_stranger_cannot_seek_follow_or_stop_a_session(
     refused = [
         eve.get("/transcode/seek/abc?time=10"),
         eve.get("/transcode/progress/abc"),
-        eve.get("/transcode/crop/abc"),
         eve.delete("/transcode/abc"),
         eve.post("/transcode/abc/stop"),
     ]
     assert [(r.status_code, r.json()) for r in refused] == [
         (404, {"detail": "Session not found"}),
-    ] * 5
+    ] * 4
     assert "seek_offset" not in sessions["abc"]
     assert process.returncode is None
 
@@ -2986,6 +3055,37 @@ def test_subtitle_file_undecodable_returns_empty_vtt(
     assert _subtitle(monkeypatch, sessions, tmp_path)[0] == b"WEBVTT\n\n"
 
 
+def test_a_continued_subtitle_track_is_served_whole(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sessions: dict[str, TranscodeSession],
+) -> None:
+    """A re-cut continued the movie: its cues follow in a part of their own."""
+    tmp_path.joinpath("sub0.vtt").write_text("WEBVTT\n\n00:01.000 --> 00:02.000\na\n\n")
+    tmp_path.joinpath("sub0-9.vtt").write_text("WEBVTT\n\n00:25.000 --> 00:26.000\nb\n\n")
+    assert _subtitle(monkeypatch, sessions, tmp_path)[0] == (
+        b"WEBVTT\n\n00:01.000 --> 00:02.000\na\n\n00:25.000 --> 00:26.000\nb\n\n"
+    )
+
+
+def test_a_continued_subtitle_playlist_is_served_whole(
+    api: TestClient,
+    tmp_path: Path,
+    sessions: dict[str, TranscodeSession],
+) -> None:
+    sessions["abc"] = _session(tmp_path / "abc", is_vod=True)
+    (tmp_path / "abc" / "sub0.m3u8").write_text(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:4.0,\nsub0_000000.vtt\n#EXT-X-ENDLIST\n",
+    )
+    (tmp_path / "abc" / "sub0-9.m3u8").write_text(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:9.0,\nsub0_000001.vtt\n",
+    )
+    assert api.get("/transcode/abc/sub0.m3u8").text == (
+        "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:4.000000,\nsub0_000000.vtt\n"
+        "#EXTINF:5.000000,\nsub0_000001.vtt\n"
+    )
+
+
 def test_transcode_clear_refuses_cast_url(
     api: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -3001,11 +3101,14 @@ def test_transcode_clear_refuses_cast_url(
     monkeypatch.setattr(chromecast.manager, "_sessions", {"testuser": casting})
     resp = api.delete(
         "/transcode-clear",
-        params={"ref": auth.stream_ref("testuser", "http://up/x")},
+        params={"ref": auth.stream_ref("testuser", "http://up/x", source_id="")},
     )
     assert resp.status_code == 409
     # Only the viewer a stream was issued to may clear it.
-    other = api.delete("/transcode-clear", params={"ref": auth.stream_ref("other", "http://up/x")})
+    other = api.delete(
+        "/transcode-clear",
+        params={"ref": auth.stream_ref("other", "http://up/x", source_id="")},
+    )
     assert other.status_code == 403
 
 
@@ -3020,7 +3123,7 @@ def test_transcode_clear_stops_cached_session(
     monkeypatch.setattr(transcode, "_url_to_session", urls)
     resp = api.delete(
         "/transcode-clear",
-        params={"ref": auth.stream_ref("testuser", "http://up/x")},
+        params={"ref": auth.stream_ref("testuser", "http://up/x", source_id="")},
     )
     assert resp.json() == {"status": "cleared", "session_id": "sid"}
     assert sessions == {}
@@ -3056,7 +3159,7 @@ def test_settings_page_loads_file_caches(
     for name in ("LiveCat", "VodCat", "SeriesCat"):
         assert name in resp.text
     data = cache.get_cache()
-    assert data.get("epg_urls") == []
+    assert data.get("live_streams") == []
     assert data.get("vod_streams") == []
     assert data.get("series") == []
 
@@ -3179,8 +3282,7 @@ def test_delete_source_clears_its_data(api: TestClient, guide_db: None) -> None:
     assert resp.status_code == 303
     assert resp.headers["location"] == "/settings"
     assert [s["id"] for s in cache.load_server_settings()["sources"]] == ["keep"]
-    remaining = epg.get_programs_in_range("ch", now, now + timedelta(hours=1))
-    assert [p.source_id for p in remaining] == ["keep"]
+    assert list(epg.listings_end_by_source()) == ["keep"]
     assert cache.load_file_cache("live_data") is None
 
 
@@ -3200,11 +3302,8 @@ def test_guide_refresh_workers(
     del guide_db
     threads = testing.ThreadRecorder(run_inline=False)
     testing.install_threads(monkeypatch, threads, main, m3u_module)
-    live = {
-        "cats": [{"category_id": "c"}],
-        "streams": [{"stream_id": 1, "name": "S"}],
-        "epg_urls": [["http://e/epg", 5, "x"]],
-    }
+    live = {"cats": [{"category_id": "c"}], "streams": [{"stream_id": 1, "name": "S"}]}
+    _set_sources({"id": "x", "name": "X", "type": "epg", "url": "http://e/epg", "epg_timeout": 5})
     # A stale file cache is served while it refreshes, then rewritten fresh.
     (cache.CACHE_DIR / "live_data.json").write_text(json.dumps({"data": live, "timestamp": 0}))
     resp = api.get("/guide/refresh", follow_redirects=False)
@@ -3217,18 +3316,19 @@ def test_guide_refresh_workers(
 
     refresh_live.run()
     assert data.get("live_streams") == live["streams"]
-    assert data.get("epg_urls") == [("http://e/epg", 5, "x")]
     saved = cache.load_file_cache("live_data")
     assert saved is not None and saved[0] == live and saved[1] > 0
     assert "live_refresh" not in flags
 
     now = datetime.now(timezone.utc)
-    _insert_program("old", "x", now, now + timedelta(hours=1))
+    _insert_program("ch", "x", now - timedelta(hours=3), now - timedelta(hours=2))
+    _insert_program("ch", "x", now, now + timedelta(hours=1))
     web.routes["http://e/epg"] = _xmltv_route("ch", "Fresh", now)
     data["epg_error"] = "old"
     refresh_epg.run()
     assert web.urls == ["http://e/epg"]
-    assert epg.get_program_count() == 1
+    # The fresh feed replaces the schedule from its start; earlier listings stay for catch-up.
+    assert epg.get_program_count() == 2
     assert "epg_error" not in data
     assert "epg_refresh" not in flags
 
@@ -3239,8 +3339,7 @@ def test_guide_refresh_workers(
         refresh_live.target()
         refresh_epg.target()
         assert data.get("epg_error") == "live_dvr_mins must be an integer"
-        no_epg_urls: list[tuple[str, int, str]] = []
-        data["epg_urls"] = no_epg_urls
+        cache.SERVER_SETTINGS_FILE.write_text("{}")
         refresh_epg.target()
     assert "Live refresh failed: live_dvr_mins must be an integer" in caplog.text
     assert "EPG refresh: no EPG URLs available" in caplog.text

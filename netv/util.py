@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from http import client
 from http.client import HTTPMessage, HTTPResponse
-from typing import IO, cast, get_args, get_origin, get_type_hints, is_typeddict, override
+from typing import IO, TypeVar, cast, get_args, get_origin, get_type_hints, is_typeddict, override
 from urllib import error, parse, request
 
+import fcntl
 import functools
 import ipaddress
 import json
@@ -23,6 +24,9 @@ import tempfile
 from treekle import MutablePlainTree, json_loads, mutable, to_plain
 
 from netv import userdirs
+
+
+_T = TypeVar("_T")
 
 
 def redact_url_credentials(value: str) -> str:
@@ -176,6 +180,43 @@ def read_json_object(path: pathlib.Path) -> dict[str, MutablePlainTree]:
     return json_loads(path.read_text(), dict[str, MutablePlainTree])
 
 
+def update_json_object(
+    path: pathlib.Path,
+    change: Callable[[dict[str, MutablePlainTree]], _T],
+    *,
+    unreadable_as_empty: bool = False,
+) -> _T:
+    """Read, change and write back the JSON object at ``path``, one writer at a time.
+
+    The lock is on a file beside ``path``, so it holds off writers in every process
+    (the web app and the gateway share their settings) as well as every thread.
+
+    Args:
+        path: JSON file holding one object.
+        change: Edits the stored object in place; what it returns is returned.
+        unreadable_as_empty: Start from ``{}`` when the file is not a JSON object,
+            rather than raising ``ValueError``.
+
+    Returns:
+        result: What ``change`` returned. The file is written only if it changed.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(f".{path.name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stored: dict[str, MutablePlainTree] = {}
+        try:
+            stored = read_json_object(path)
+        except ValueError:
+            if not unreadable_as_empty:
+                raise
+        # Serialized, so a change of key order alone counts: dicts compare equal regardless.
+        before = json.dumps(stored)
+        result = change(stored)
+        if json.dumps(stored) != before:
+            atomic_write_json(path, stored)
+        return result
+
+
 def write_json_object(path: pathlib.Path, value: Mapping[str, object], schema: object) -> None:
     """Replace the JSON object at ``path`` with ``value``, keeping keys ``schema`` lacks.
 
@@ -184,12 +225,14 @@ def write_json_object(path: pathlib.Path, value: Mapping[str, object], schema: o
         value: New content, shaped by ``schema``.
         schema: The ``TypedDict`` describing ``value``; see ``merge_unknown``.
     """
-    try:
-        stored: MutablePlainTree = read_json_object(path)
-    except ValueError:
-        # An unreadable file was always overwritten whole; nothing in it survives.
-        stored = {}
-    atomic_write_json(path, merge_unknown(stored, mutable(to_plain(value)), schema))
+
+    def replace(stored: dict[str, MutablePlainTree]) -> None:
+        merged = merge_unknown(stored, mutable(to_plain(value)), schema)
+        stored.clear()
+        stored.update(cast("dict[str, MutablePlainTree]", merged))
+
+    # An unreadable file was always overwritten whole; nothing in it survives.
+    update_json_object(path, replace, unreadable_as_empty=True)
 
 
 def merge_unknown(

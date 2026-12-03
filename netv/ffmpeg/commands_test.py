@@ -23,7 +23,7 @@ from netv.ffmpeg.commands import (
     get_live_hls_list_size,
     get_transcode_dir,
     http_reconnect_args,
-    limit_live_video_bitrate,
+    live_video_bitrates,
 )
 from netv.ffmpeg.letterbox import CropBox
 from netv.ffmpeg.letterbox_test import SCOPE
@@ -91,7 +91,12 @@ class TestBuildVideoArgs:
     )
     @pytest.mark.parametrize("deinterlace", [True, False])
     @pytest.mark.parametrize("max_resolution", ["1080p", "720p", "4k"])
-    def test_all_hw_combinations(self, hw: HwAccel, deinterlace: bool, max_resolution: str):
+    def test_all_hw_combinations(
+        self,
+        hw: HwAccel,
+        deinterlace: bool,
+        max_resolution: cache.MaxResolution,
+    ):
         """Test all hardware/deinterlace/resolution combinations produce valid args."""
         pre, post = _build_video_args(
             copy_video=False,
@@ -99,7 +104,7 @@ class TestBuildVideoArgs:
             deinterlace=deinterlace,
             use_hw_pipeline=(hw not in ("software", "nvenc+software", "amf+software")),
             max_resolution=max_resolution,
-            quality="high",
+            rate="high",
         )
 
         if hw in ("nvenc+vaapi", "nvenc+software") or hw in ("amf+vaapi", "amf+software"):
@@ -130,7 +135,7 @@ class TestBuildVideoArgs:
             deinterlace=False,
             use_hw_pipeline=False,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
         )
         assert pre == []
         assert post == ["-c:v", "copy"]
@@ -143,7 +148,7 @@ class TestBuildVideoArgs:
             deinterlace=True,
             use_hw_pipeline=True,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
         )
         assert "-hwaccel" in pre
         vf = post[post.index("-vf") + 1]
@@ -158,7 +163,7 @@ class TestBuildVideoArgs:
             deinterlace=True,
             use_hw_pipeline=False,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
         )
         assert pre == []
         vf = post[post.index("-vf") + 1]
@@ -178,7 +183,7 @@ class TestBuildVideoArgs:
             deinterlace=False,
             use_hw_pipeline=False,
             max_resolution="4k",
-            quality="high",
+            rate="high",
             picture=(0, 720),
         )
 
@@ -233,7 +238,7 @@ class TestBuildVideoArgs:
             deinterlace=True,
             use_hw_pipeline=True,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
         )
         vf = post[post.index("-vf") + 1]
         assert "deinterlace_vaapi=auto=1," in vf
@@ -247,7 +252,7 @@ class TestBuildVideoArgs:
             deinterlace=True,
             use_hw_pipeline=True,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
         )
         vf = post[post.index("-vf") + 1]
         assert "vpp_qsv" in vf
@@ -261,7 +266,7 @@ class TestBuildVideoArgs:
             deinterlace=True,
             use_hw_pipeline=False,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
         )
         assert pre == []
         vf = post[post.index("-vf") + 1]
@@ -271,7 +276,7 @@ class TestBuildVideoArgs:
         "quality,expected_qp",
         [("high", "20"), ("medium", "28"), ("low", "35")],
     )
-    def test_quality_presets(self, quality: str, expected_qp: str):
+    def test_quality_presets(self, quality: cache.Quality, expected_qp: str):
         """Test quality presets map to correct QP values."""
         _, post = _build_video_args(
             copy_video=False,
@@ -279,7 +284,7 @@ class TestBuildVideoArgs:
             deinterlace=False,
             use_hw_pipeline=True,
             max_resolution="1080p",
-            quality=quality,
+            rate=quality,
         )
         assert expected_qp in post
 
@@ -308,6 +313,7 @@ class TestBuildVideoArgs:
             max_resolution="4k",
             deinterlace_fallback=False,
             input_args=(),
+            rate="high",
         )
 
         assert "dnn_processing=" in command[command.index("-vf") + 1]
@@ -324,7 +330,7 @@ class TestBuildVideoArgs:
                 deinterlace=False,
                 use_hw_pipeline=False,
                 max_resolution="1080p",
-                quality="high",
+                rate="high",
             )
 
     def test_nvenc_hdr_with_libplacebo(self, fake_run: FakeRun):
@@ -336,7 +342,7 @@ class TestBuildVideoArgs:
             deinterlace=False,
             use_hw_pipeline=True,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
             is_hdr=True,
         )
         vf = post[post.index("-vf") + 1]
@@ -355,7 +361,7 @@ class TestBuildVideoArgs:
             deinterlace=False,
             use_hw_pipeline=True,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
             is_hdr=True,
         )
         vf = post[post.index("-vf") + 1]
@@ -372,7 +378,7 @@ class TestBuildVideoArgs:
             deinterlace=True,
             use_hw_pipeline=True,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
             is_hdr=True,
         )
         vf = post[post.index("-vf") + 1]
@@ -390,7 +396,7 @@ class TestBuildVideoArgs:
             deinterlace=True,
             use_hw_pipeline=False,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
             is_hdr=True,
         )
         vf = post[post.index("-vf") + 1]
@@ -408,7 +414,7 @@ class TestBuildVideoArgs:
             deinterlace=False,
             use_hw_pipeline=True,
             max_resolution="1080p",
-            quality="high",
+            rate="high",
             is_hdr=True,
         )
         vf = post[post.index("-vf") + 1]
@@ -548,6 +554,8 @@ class TestHlsAssemblyContract:
             ],
             sr_segment_duration=2.5,
             input_args=proxy.ffmpeg_input_args("https://source/stream", ""),
+            max_resolution="1080p",
+            rate="high",
         )
         deinterlace = not has_media and not is_vod
         video_pre: list[str] = []
@@ -572,7 +580,10 @@ class TestHlsAssemblyContract:
                 "h264_nvenc",
                 "-preset",
                 "p5",
-                *(["-rc", "constqp", "-qp", "20"] if is_vod else []),
+                "-rc",
+                "constqp",
+                "-qp",
+                "20",
                 "-bf",
                 "0",
                 "-spatial-aq",
@@ -634,6 +645,8 @@ class TestHlsAssemblyContract:
                 "segment",
                 "-segment_time",
                 "2" if sr else "3",
+                "-segment_start_number",
+                "0",
                 "-segment_list",
                 f"/output/sub{number}.m3u8",
                 "-segment_list_type",
@@ -676,22 +689,18 @@ class TestHlsAssemblyContract:
             if is_vod
             else ["-hls_init_time", "1", "-hls_flags", "delete_segments"]
         )
-        if sr and not is_vod:
-            expected += [
-                "-rc",
-                "vbr",
-                "-b:v",
-                "6000000",
-                "-maxrate",
-                "8000000",
-                "-bufsize",
-                "8000000",
-            ]
         expected += ["/output/stream.m3u8"]
         assert cmd == expected
 
     def test_default_forwarding(self):
-        cmd = build_hls_ffmpeg_cmd("input", "software", "/output", input_args=())
+        cmd = build_hls_ffmpeg_cmd(
+            "input",
+            "software",
+            "/output",
+            input_args=(),
+            max_resolution="1080p",
+            rate="high",
+        )
         assert _between(cmd, "0:a:0", "-max_delay") == [
             *_software_video(deinterlace=True),
             *_UNKNOWN_LAYOUT_AAC,
@@ -707,6 +716,8 @@ class TestHlsAssemblyContract:
             "/output",
             media_info=dolby,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         passthrough = build_hls_ffmpeg_cmd(
             "input",
@@ -715,6 +726,8 @@ class TestHlsAssemblyContract:
             media_info=dolby,
             audio_passthrough=True,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         assert default[default.index("-c:a") + 1] == "aac"
         assert passthrough[passthrough.index("-c:a") + 1] == "copy"
@@ -736,7 +749,7 @@ class TestHlsAssemblyContract:
             media_info=media if probed_as == "media_info" else None,
             source=media if probed_as == "source" else None,
             max_resolution="720p",
-            quality="low",
+            rate="low",
             input_args=(),
         )
         tonemap = (
@@ -771,6 +784,8 @@ class TestHlsAssemblyContract:
             "/output",
             source=media_info(video_codec=codec),
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         supported = {
             # Broadcast TV's MPEG-2 decodes on every NVDEC generation.
@@ -787,7 +802,15 @@ class TestHlsAssemblyContract:
     @pytest.mark.parametrize("hw", ["nvenc+software", "vaapi", "qsv", "amf+software", "software"])
     def test_copied_video_skips_hardware_pipeline(self, fake_run: FakeRun, hw: HwAccel):
         fake_run.program("nvidia-smi", Program(stdout="NVIDIA GeForce RTX 3080, 8.6\n"))
-        cmd = build_hls_ffmpeg_cmd("input", hw, "/output", media_info=media_info(), input_args=())
+        cmd = build_hls_ffmpeg_cmd(
+            "input",
+            hw,
+            "/output",
+            media_info=media_info(),
+            input_args=(),
+            max_resolution="1080p",
+            rate="high",
+        )
         assert cmd[cmd.index("-c:v") + 1] == "copy"
         assert "-hwaccel" not in cmd
         assert fake_run.calls == []
@@ -800,6 +823,8 @@ class TestHlsAssemblyContract:
             media_info=media_info(video_codec="vp8"),
             source=media_info(video_codec="h264"),
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         assert "-hwaccel" not in cmd
         assert cmd[cmd.index("-c:v") + 1] == "h264_qsv"
@@ -831,6 +856,8 @@ class TestHlsAssemblyContract:
             source=media if probed_as == "source" else None,
             deinterlace_fallback=fallback,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         expected = interlaced if height == 1 else (not is_vod if fallback is None else fallback)
         assert cmd[cmd.index("-vf") + 1].startswith("fps=source_fps,yadif=0:-1:1,") is expected
@@ -859,6 +886,8 @@ class TestHlsAssemblyContract:
             "/output",
             source=progressive,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         vod = build_hls_ffmpeg_cmd(
             "input",
@@ -866,13 +895,22 @@ class TestHlsAssemblyContract:
             "/output",
             media_info=progressive,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         live_vf = live[live.index("-vf") + 1]
         assert live_vf.startswith("fps=source_fps,yadif=0:-1:1,") is live_deinterlaced
         assert "yadif" not in vod[vod.index("-vf") + 1]
 
     def test_missing_codec_does_not_probe_gpu(self, fake_run: FakeRun):
-        cmd = build_hls_ffmpeg_cmd("input", "nvenc+software", "/output", input_args=())
+        cmd = build_hls_ffmpeg_cmd(
+            "input",
+            "nvenc+software",
+            "/output",
+            input_args=(),
+            max_resolution="1080p",
+            rate="high",
+        )
         assert fake_run.calls == []
         assert "-hwaccel" not in cmd
 
@@ -893,6 +931,8 @@ class TestBuildHlsFfmpegCmd:
             "/tmp/output",
             is_vod=is_vod,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
 
         assert cmd[0] == "ffmpeg"
@@ -914,7 +954,15 @@ class TestBuildHlsFfmpegCmd:
 
     def test_vod_hls_flags(self):
         """Test VOD has correct HLS flags."""
-        cmd = build_hls_ffmpeg_cmd("http://test", "software", "/tmp", is_vod=True, input_args=())
+        cmd = build_hls_ffmpeg_cmd(
+            "http://test",
+            "software",
+            "/tmp",
+            is_vod=True,
+            input_args=(),
+            max_resolution="1080p",
+            rate="high",
+        )
         assert "-hls_playlist_type" in cmd
         assert "event" in cmd
         assert "-hls_list_size" in cmd
@@ -924,7 +972,15 @@ class TestBuildHlsFfmpegCmd:
     def test_live_hls_flags(self, dvr_mins: int, list_size: str):
         """Test live has correct HLS flags for the configured DVR window."""
         _save_dvr(dvr_mins)
-        cmd = build_hls_ffmpeg_cmd("http://test", "software", "/tmp", is_vod=False, input_args=())
+        cmd = build_hls_ffmpeg_cmd(
+            "http://test",
+            "software",
+            "/tmp",
+            is_vod=False,
+            input_args=(),
+            max_resolution="1080p",
+            rate="high",
+        )
         assert "delete_segments" in cmd
         assert "-hls_list_size" in cmd
         assert cmd[cmd.index("-hls_list_size") + 1] == list_size
@@ -940,6 +996,7 @@ class TestBuildHlsFfmpegCmd:
             media_info=media,
             max_resolution="1080p",
             input_args=(),
+            rate="high",
         )
         assert "-c:v" in cmd
         assert cmd[cmd.index("-c:v") + 1] == "copy"
@@ -955,6 +1012,8 @@ class TestBuildHlsFfmpegCmd:
             is_vod=True,
             media_info=media,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         assert cmd[cmd.index("-c:v") + 1] != "copy"
         assert "-hwaccel" in cmd
@@ -970,16 +1029,13 @@ class TestBuildHlsFfmpegCmd:
             media_info=media,
             max_resolution="1080p",
             input_args=(),
+            rate="high",
         )
         assert cmd[cmd.index("-c:v") + 1] != "copy"
 
     def test_can_remux_live_compatible_source(self):
         """Test a browser-compatible progressive H.264/AAC source can remux."""
         assert can_remux_live(media_info(), "1080p")
-
-    def test_can_remux_live_defaults_to_a_1080p_ceiling(self):
-        assert can_remux_live(media_info(height=1080))
-        assert not can_remux_live(media_info(height=1440))
 
     def test_can_remux_live_rejects_unplayable_sources(self):
         """Test remux is rejected for missing info or incompatible sources."""
@@ -1025,6 +1081,8 @@ class TestBuildHlsFfmpegCmd:
             source=audio,
             audio_passthrough=passthrough,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         assert cmd[cmd.index("-c:v") + 1] != "copy"
         index = cmd.index("-c:a")
@@ -1042,6 +1100,8 @@ class TestBuildHlsFfmpegCmd:
             "/tmp",
             user_agent="TestAgent/1.0",
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         assert "-user_agent" in cmd
         assert "TestAgent/1.0" in cmd
@@ -1054,6 +1114,8 @@ class TestBuildHlsFfmpegCmd:
             "/tmp",
             media_info=None,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         assert "-probesize" in cmd
         assert "-analyzeduration" in cmd
@@ -1067,11 +1129,20 @@ class TestBuildHlsFfmpegCmd:
             "/tmp",
             media_info=media,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         assert "-probesize" not in cmd
 
+    @pytest.mark.parametrize("probed_as", ["media_info", "source"])
     @pytest.mark.parametrize(("audio_index", "mapped"), [(None, "0:a:0"), (3, "0:3")])
-    def test_maps_the_chosen_audio_track(self, audio_index: int | None, mapped: str):
+    def test_maps_the_chosen_audio_track(
+        self,
+        audio_index: int | None,
+        mapped: str,
+        probed_as: str,
+    ):
+        """A live relay's sample chooses its track as a probed movie does."""
         media = MediaInfo(
             video_codec="h264",
             audio_codec="aac",
@@ -1083,8 +1154,11 @@ class TestBuildHlsFfmpegCmd:
             "software",
             "/o",
             True,
-            media_info=media,
+            media_info=media if probed_as == "media_info" else None,
+            source=media if probed_as == "source" else None,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         assert cmd[cmd.index("0:v:0") + 2] == mapped
 
@@ -1100,6 +1174,8 @@ class TestBuildHlsFfmpegCmd:
             "/tmp/out",
             subtitles=subs,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         assert "-map" in cmd
         assert "0:2" in cmd
@@ -1123,6 +1199,8 @@ class TestBuildHlsFfmpegCmd:
             is_vod=False,
             subtitles=subs,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         segment_output = cmd[
             cmd.index("/tmp/out/sub0.vtt") + 1 : cmd.index("/tmp/out/sub0_%06d.vtt")
@@ -1139,6 +1217,8 @@ class TestBuildHlsFfmpegCmd:
             is_vod=True,
             subtitles=subs,
             input_args=(),
+            max_resolution="1080p",
+            rate="high",
         )
         segment_output = cmd[
             cmd.index("/tmp/out/sub0.vtt") + 1 : cmd.index("/tmp/out/sub0_%06d.vtt")
@@ -1150,7 +1230,15 @@ class TestBuildHlsFfmpegCmd:
 @pytest.mark.parametrize("url", ["http://test/live.ts", "https://test/live.m3u8"])
 def test_http_reconnect_options_shared_by_live_and_vod(url: str):
     for is_vod in (False, True):
-        cmd = build_hls_ffmpeg_cmd(url, "software", "/tmp", is_vod=is_vod, input_args=())
+        cmd = build_hls_ffmpeg_cmd(
+            url,
+            "software",
+            "/tmp",
+            is_vod=is_vod,
+            input_args=(),
+            max_resolution="1080p",
+            rate="high",
+        )
         expected = http_reconnect_args(url)
         start = cmd.index("-reconnect")
         assert cmd[start : start + len(expected)] == expected
@@ -1162,37 +1250,51 @@ def test_http_reconnect_options_shared_by_live_and_vod(url: str):
 @pytest.mark.parametrize("url", ["/tmp/input.m3u8", "file:/tmp/input.ts", "udp://test:1234"])
 def test_non_http_inputs_do_not_need_command_repairs(url: str):
     assert http_reconnect_args(url) == []
-    cmd = build_hls_ffmpeg_cmd(url, "software", "/tmp", input_args=())
+    cmd = build_hls_ffmpeg_cmd(
+        url,
+        "software",
+        "/tmp",
+        input_args=(),
+        max_resolution="1080p",
+        rate="high",
+    )
     assert not any(arg.startswith("-reconnect") for arg in cmd)
 
 
-@pytest.mark.parametrize("is_vod", [False, True])
-def test_live_ai_upscale_uses_shared_bitrate_policy(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    is_vod: bool,
+@pytest.mark.parametrize(
+    ("hw", "rate", "control"),
+    [
+        ("nvenc+software", "high", "-rc constqp -qp 20 -rc-lookahead"),
+        ("nvenc+software", None, "-rc vbr -b:v 16000000 -maxrate 20000000 -bufsize 20000000 -rc"),
+        ("amf+software", "low", "-rc cqp -qp_i 35 -qp_p 35 -quality"),
+        ("amf+software", None, "-rc vbr_peak -b:v 16000000 -maxrate 20000000 -bufsize 20000000 -q"),
+        ("vaapi", "medium", "-rc_mode CQP -qp 28 -bf"),
+        ("vaapi", None, "-rc_mode VBR -b:v 16000000 -maxrate 20000000 -bufsize 20000000 -bf"),
+        ("qsv", "high", "-c:v h264_qsv -global_quality 20 -bf"),
+        ("qsv", None, "-c:v h264_qsv -b:v 16000000 -maxrate 20000000 -bufsize 20000000 -bf"),
+        ("software", "medium", "-preset veryfast -crf 26 -bf"),
+        (
+            "software",
+            None,
+            "-preset veryfast -b:v 16000000 -maxrate 20000000 -bufsize 20000000 -bf",
+        ),
+    ],
+)
+def test_the_rate_passed_picks_each_encoder_s_rate_control(
+    hw: HwAccel,
+    rate: cache.Quality | None,
+    control: str,
 ):
-    _enable_sr(monkeypatch, tmp_path, model="nomos")
-    cmd = build_hls_ffmpeg_cmd(
-        "https://provider.example/live.m3u8",
-        "nvenc+software",
-        "/tmp/output",
-        is_vod=is_vod,
+    """A quality encodes at constant quality; a live rendition's cap bounds its bitrate."""
+    _, post = _build_video_args(
+        copy_video=False,
+        hw=hw,
+        deinterlace=False,
+        use_hw_pipeline=False,
         max_resolution="4k",
-        input_args=(),
+        rate=live_video_bitrates("4k") if rate is None else rate,
     )
-    assert "dnn_processing=" in cmd[cmd.index("-vf") + 1]
-    if is_vod:
-        assert cmd[cmd.index("-rc") + 1] == "constqp"
-        assert "-maxrate" not in cmd
-    else:
-        assert cmd[cmd.index("-rc") + 1] == "vbr"
-        assert cmd[cmd.index("-b:v") + 1] == "16000000"
-        assert cmd[cmd.index("-maxrate") + 1] == "20000000"
-        original = cmd.copy()
-        limit_live_video_bitrate(cmd, "4k")
-        assert cmd == original
-        assert cmd.count("-maxrate") == 1
+    assert control in " ".join(post)
 
 
 class TestAspectRatioHandling:
@@ -1209,7 +1311,12 @@ class TestAspectRatioHandling:
             (1600, "4k", False),
         ],
     )
-    def test_scaling_decisions(self, input_height: int, max_res: str, should_scale: bool):
+    def test_scaling_decisions(
+        self,
+        input_height: int,
+        max_res: cache.MaxResolution,
+        should_scale: bool,
+    ):
         """Test correct scaling decisions for various input heights."""
         media = media_info(height=input_height, pix_fmt="yuv420p10le")
         cmd = build_hls_ffmpeg_cmd(
@@ -1220,6 +1327,7 @@ class TestAspectRatioHandling:
             media_info=media,
             max_resolution=max_res,
             input_args=(),
+            rate="high",
         )
         vf = cmd[cmd.index("-vf") + 1]
         max_h = {"1080p": 1080, "720p": 720, "4k": 2160}[max_res]
@@ -1360,7 +1468,15 @@ def test_network_inputs_reach_the_provider_only_through_the_egress_proxy():
     tuner = "http://192.168.1.87:5004/auto/v5.1"
     for url, source_id in (("http://8.8.8.8/movie/u/p/1.mkv", ""), (tuner, "t")):
         expected = proxy.ffmpeg_input_args(url, source_id)
-        cmd = build_hls_ffmpeg_cmd(url, "software", "/tmp", is_vod=True, input_args=expected)
+        cmd = build_hls_ffmpeg_cmd(
+            url,
+            "software",
+            "/tmp",
+            is_vod=True,
+            input_args=expected,
+            max_resolution="1080p",
+            rate="high",
+        )
         start = cmd.index("-protocol_whitelist")
         assert cmd[start : start + len(expected)] == expected
         assert start + len(expected) <= cmd.index("-i")
@@ -1398,7 +1514,7 @@ def test_bandwidth_saver_bypasses_ai_and_scales_down(
         "/tmp/hls",
         media_info=media_info,
         max_resolution="720p",
-        quality="low",
+        rate="low",
         allow_upscale=False,
         input_args=(),
     )
@@ -1422,6 +1538,7 @@ def test_allow_upscale_gates_ai_for_low_resolution_sources(
         max_resolution="720p",
         allow_upscale=allow_upscale,
         input_args=(),
+        rate="high",
     )
     assert ("dnn_processing" in " ".join(cmd)) is allow_upscale
 
@@ -1444,6 +1561,7 @@ def test_ai_upscale_engine_follows_source_height(
         media_info=None if height is None else media_info(height=height),
         max_resolution="4k",
         input_args=(),
+        rate="high",
     )
     engine = tmp_path / f"2x-nomosuni-compact_{engine_height}p_fp16.engine"
     assert f"model={engine}," in cmd[cmd.index("-vf") + 1]
@@ -1474,6 +1592,7 @@ def test_archive_policy_copies_compatible_source_without_ai_upscaling(
         max_resolution="4k",
         allow_upscale=False,
         input_args=(),
+        rate="high",
     )
     assert cmd[cmd.index("-c:v") + 1] == "copy"
     assert cmd[cmd.index("-c:a") + 1] == "copy"
@@ -1487,14 +1606,15 @@ def _server_settings() -> ServerSettings:
         "vod_transcode_cache_mins": 60,
         "live_dvr_mins": 120,
         "transcode_dir": "",
-        "probe_live": True,
         "probe_movies": True,
         "probe_series": False,
         "sources": [],
         "user_agent_preset": "tivimate",
         "user_agent_custom": "",
-        "bars_live": "hide",
+        "bars_live": "cut",
         "bars_vod": "cut",
+        "max_resolution": "1080p",
+        "quality": "high",
     }
 
 
@@ -1502,7 +1622,9 @@ def test_init_sets_settings_and_engine_dir(monkeypatch: pytest.MonkeyPatch, prob
     # cache.initialize resolves a path still at its legacy default, so this proves it ran.
     monkeypatch.setattr(cache, "LOGOS_DIR", cache.APP_DIR / ".cache" / "logos")
     (probe_state / "series_probe_cache.json").write_text(
-        json.dumps({"4": {"name": "Show", "episodes": {"1": {"video_codec": "h264", "width": 0}}}}),
+        json.dumps(
+            {"s:4": {"name": "Show", "episodes": {"1": {"video_codec": "h264", "width": 0}}}},
+        ),
     )
     settings = _server_settings()
     settings["sr_model"] = "x"
@@ -1511,7 +1633,28 @@ def test_init_sets_settings_and_engine_dir(monkeypatch: pytest.MonkeyPatch, prob
     assert probe_state / "logos" == cache.LOGOS_DIR
     assert commands._sr_engine_dir == "/engines"
     assert commands.get_settings() is settings
-    assert list(probe._series_probe_cache[4]["episodes"]) == [1]
+    assert list(probe._series_probe_cache["s:4"]["episodes"]) == [1]
+
+
+def test_engine_dir_defaults_to_the_ffmpeg_build(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("SR_ENGINE_DIR", raising=False)
+    assert commands.sr_engine_dir() == Path("~/ffmpeg_build/models").expanduser()
+
+
+def test_only_the_shipped_model_s_engines_are_discovered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("SR_ENGINE_DIR", str(tmp_path / "missing"))
+    assert commands.installed_sr_models() == []
+
+    monkeypatch.setenv("SR_ENGINE_DIR", str(tmp_path))
+    (tmp_path / "retired-model_720p_fp16.engine").write_bytes(b"engine")
+    (tmp_path / f"{commands.SR_MODEL}_720p_fp32.engine").write_bytes(b"engine")
+    assert commands.installed_sr_models() == []
+
+    (tmp_path / f"{commands.SR_MODEL}_720p_fp16.engine").write_bytes(b"engine")
+    assert commands.installed_sr_models() == ["2x-nomosuni-compact"]
 
 
 def test_init_without_engine_dir_disables_upscale(
@@ -1545,6 +1688,8 @@ def test_hls_media_info_adds_hls_demuxer_options():
         "/out",
         media_info=media_info(is_hls=True),
         input_args=(),
+        max_resolution="1080p",
+        rate="high",
     )
     i = cmd.index("-i")
     assert cmd[i - 4 : i] == ["-f", "hls", "-extension_picky", "0"]
@@ -1609,9 +1754,6 @@ class TestSrEngineSelection:
         engine = engine_dir / "2x-nomosuni-compact_1080p_fp16.engine"
         engine.write_bytes(b"")
         assert _build_sr_filter((0, 1080), 1080) == ""
-        no_target = _build_sr_filter((0, 720), 0)
-        assert no_target.endswith(f"dnn_processing=dnn_backend=tensorrt:model={engine}")
-        assert "scale_cuda" not in no_target
 
 
 class TestHardwareProbes:
@@ -1646,7 +1788,7 @@ class TestVideoArgsRemainingBranches:
         hw_pipeline: bool = False,
         deinterlace: bool = False,
         hdr: bool = False,
-        res: str = "1080p",
+        res: cache.MaxResolution = "1080p",
     ) -> tuple[list[str], list[str]]:
         return _build_video_args(
             copy_video=False,
@@ -1654,7 +1796,7 @@ class TestVideoArgsRemainingBranches:
             deinterlace=deinterlace,
             use_hw_pipeline=hw_pipeline,
             max_resolution=res,
-            quality="high",
+            rate="high",
             is_hdr=hdr,
         )
 
@@ -1709,11 +1851,9 @@ class TestVideoArgsRemainingBranches:
             "fps=source_fps," + ("vpp_qsv" if hw_pipeline else "format=nv12,hwupload"),
         )
 
-    def test_software_hdr_and_unbounded_resolution(self):
+    def test_software_hdr(self):
         _, post = self._args("software", hdr=True)
         assert self._vf(post).startswith("fps=source_fps,zscale=t=linear")
-        _, post = self._args("software", res="original")
-        assert self._vf(post) == "fps=source_fps,format=yuv420p"
 
     @pytest.mark.parametrize(
         "hw",
@@ -1743,17 +1883,17 @@ _VIDEO_ARGS_CASES = [
     pytest.param(
         "nvenc+software",
         {"hw_pipeline": True, "deinterlace": False, "hdr": True},
-        ("original", "medium"),
+        ("4k", "medium"),
         {"libplacebo": True, "vaapi_baseline_only": False},
         "-hwaccel cuda -hwaccel_output_format cuda -extra_hw_frames 3",
         (
             "-vf fps=source_fps,hwdownload,format=p010le,"
             "libplacebo=tonemapping=hable:colorspace=bt709:color_primaries=bt709:co"
-            "lor_trc=bt709,format=nv12,hwupload_cuda,scale_cuda=format=nv12 -c:v "
+            "lor_trc=bt709,format=nv12,hwupload_cuda,scale_cuda=-2:min(ih\\,2160):format=nv12 -c:v "
             "h264_nvenc -preset p2 -rc constqp -qp 28 -rc-lookahead 32 -bf 3 "
             "-spatial-aq 1 -temporal-aq 1 -g 60"
         ),
-        id="cuda-hdr-placebo-orig",
+        id="cuda-hdr-placebo-4k",
     ),
     pytest.param(
         "nvenc+software",
@@ -1789,30 +1929,30 @@ _VIDEO_ARGS_CASES = [
     pytest.param(
         "nvenc+software",
         {"hw_pipeline": False, "deinterlace": False, "hdr": True},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "",
         (
             "-vf fps=source_fps,zscale=t=linear:npl=100,format=gbrpf32le,"
             "zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,"
-            "format=nv12,hwupload_cuda,scale_cuda=format=nv12 -c:v h264_nvenc "
+            "format=nv12,hwupload_cuda,scale_cuda=-2:min(ih\\,2160):format=nv12 -c:v h264_nvenc "
             "-preset p2 -rc constqp -qp 20 -rc-lookahead 32 -bf 3 -spatial-aq 1 "
             "-temporal-aq 1 -g 60"
         ),
-        id="nvsw-hdr-zscale-orig",
+        id="nvsw-hdr-zscale-4k",
     ),
     pytest.param(
         "nvenc+software",
         {"hw_pipeline": False, "deinterlace": True, "hdr": False},
-        ("original", "unknown"),
+        ("4k", "medium"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "",
         (
             "-vf fps=source_fps,format=nv12,hwupload_cuda,yadif_cuda=0:-1:1,"
-            "scale_cuda=format=nv12 -c:v h264_nvenc -preset p4 -rc constqp -qp 28 "
+            "scale_cuda=-2:min(ih\\,2160):format=nv12 -c:v h264_nvenc -preset p4 -rc constqp -qp 28 "
             "-rc-lookahead 32 -bf 3 -spatial-aq 1 -temporal-aq 1 -g 60"
         ),
-        id="nvsw-deint-orig-default-q",
+        id="nvsw-deint-4k-medium",
     ),
     pytest.param(
         "nvenc+software",
@@ -1845,15 +1985,15 @@ _VIDEO_ARGS_CASES = [
     pytest.param(
         "nvenc+vaapi",
         {"hw_pipeline": False, "deinterlace": False, "hdr": False},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         ("-hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_device /dev/dri/renderD128"),
         (
-            "-vf fps=source_fps,scale_vaapi=format=nv12,hwdownload,format=nv12,"
+            "-vf fps=source_fps,scale_vaapi=w=-2:h=min(ih\\,2160):format=nv12,hwdownload,format=nv12,"
             "hwupload_cuda -c:v h264_nvenc -preset p2 -rc constqp -qp 20 "
             "-rc-lookahead 32 -bf 3 -spatial-aq 1 -temporal-aq 1 -g 60"
         ),
-        id="nv-vaapi-plain-orig",
+        id="nv-vaapi-plain-4k",
     ),
     pytest.param(
         "amf+vaapi",
@@ -1872,26 +2012,26 @@ _VIDEO_ARGS_CASES = [
     pytest.param(
         "amf+vaapi",
         {"hw_pipeline": False, "deinterlace": False, "hdr": False},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         ("-hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_device /dev/dri/renderD128"),
         (
-            "-vf fps=source_fps,scale_vaapi=format=nv12,hwdownload,format=nv12 "
+            "-vf fps=source_fps,scale_vaapi=w=-2:h=min(ih\\,2160):format=nv12,hwdownload,format=nv12 "
             "-c:v h264_amf -rc cqp -qp_i 20 -qp_p 20 -quality balanced -g 60"
         ),
-        id="amf-vaapi-plain-orig",
+        id="amf-vaapi-plain-4k",
     ),
     pytest.param(
         "amf+software",
         {"hw_pipeline": False, "deinterlace": True, "hdr": False},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "",
         (
-            "-vf fps=source_fps,yadif=0:-1:1,format=nv12 -c:v h264_amf -rc cqp "
+            "-vf fps=source_fps,yadif=0:-1:1,scale=-2:min(ih\\,2160),format=nv12 -c:v h264_amf -rc cqp "
             "-qp_i 20 -qp_p 20 -quality balanced -g 60"
         ),
-        id="amf-sw-deint-orig",
+        id="amf-sw-deint-4k",
     ),
     pytest.param(
         "amf+software",
@@ -1910,14 +2050,14 @@ _VIDEO_ARGS_CASES = [
     pytest.param(
         "amf+software",
         {"hw_pipeline": False, "deinterlace": False, "hdr": False},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "",
         (
-            "-vf fps=source_fps,format=nv12 -c:v h264_amf -rc cqp -qp_i 20 -qp_p "
+            "-vf fps=source_fps,scale=-2:min(ih\\,2160),format=nv12 -c:v h264_amf -rc cqp -qp_i 20 -qp_p "
             "20 -quality balanced -g 60"
         ),
-        id="amf-sw-plain-orig",
+        id="amf-sw-plain-4k",
     ),
     pytest.param(
         "vaapi",
@@ -1939,17 +2079,17 @@ _VIDEO_ARGS_CASES = [
     pytest.param(
         "vaapi",
         {"hw_pipeline": True, "deinterlace": False, "hdr": False},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         (
             "-hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_device "
             "/dev/dri/renderD128 -extra_hw_frames 3"
         ),
         (
-            "-vf fps=source_fps,scale_vaapi=format=nv12 -c:v h264_vaapi -rc_mode "
+            "-vf fps=source_fps,scale_vaapi=w=-2:h=min(ih\\,2160):format=nv12 -c:v h264_vaapi -rc_mode "
             "CQP -qp 20 -bf 3 -g 60"
         ),
-        id="vaapi-hw-plain-orig",
+        id="vaapi-hw-plain-4k",
     ),
     pytest.param(
         "vaapi",
@@ -1968,14 +2108,14 @@ _VIDEO_ARGS_CASES = [
     pytest.param(
         "vaapi",
         {"hw_pipeline": False, "deinterlace": False, "hdr": False},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "-vaapi_device /dev/dri/renderD128",
         (
-            "-vf fps=source_fps,format=nv12,hwupload,scale_vaapi=format=nv12 -c:v "
+            "-vf fps=source_fps,format=nv12,hwupload,scale_vaapi=w=-2:h=min(ih\\,2160):format=nv12 -c:v "
             "h264_vaapi -rc_mode CQP -qp 20 -bf 3 -g 60"
         ),
-        id="vaapi-sw-plain-orig",
+        id="vaapi-sw-plain-4k",
     ),
     pytest.param(
         "vaapi",
@@ -2032,14 +2172,14 @@ _VIDEO_ARGS_CASES = [
     pytest.param(
         "qsv",
         {"hw_pipeline": True, "deinterlace": False, "hdr": False},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "-hwaccel qsv -hwaccel_output_format qsv",
         (
-            "-vf fps=source_fps,scale_qsv=format=nv12 -c:v h264_qsv "
+            "-vf fps=source_fps,scale_qsv=w=-2:h=min(ih\\,2160):format=nv12 -c:v h264_qsv "
             "-global_quality 20 -bf 3 -look_ahead 1 -look_ahead_depth 40 -g 60"
         ),
-        id="qsv-hw-plain-orig",
+        id="qsv-hw-plain-4k",
     ),
     pytest.param(
         "qsv",
@@ -2072,33 +2212,33 @@ _VIDEO_ARGS_CASES = [
     pytest.param(
         "qsv",
         {"hw_pipeline": False, "deinterlace": False, "hdr": True},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "-init_hw_device qsv=hw -filter_hw_device hw",
         (
             "-vf fps=source_fps,format=nv12,hwupload=extra_hw_frames=64,"
-            "vpp_qsv=tonemap=1:format=nv12,scale_qsv=format=nv12 -c:v h264_qsv "
+            "vpp_qsv=tonemap=1:format=nv12,scale_qsv=w=-2:h=min(ih\\,2160):format=nv12 -c:v h264_qsv "
             "-global_quality 20 -bf 3 -look_ahead 1 -look_ahead_depth 40 -g 60"
         ),
-        id="qsv-sw-hdr-orig",
+        id="qsv-sw-hdr-4k",
     ),
     pytest.param(
         "qsv",
         {"hw_pipeline": False, "deinterlace": False, "hdr": False},
-        ("original", "high"),
+        ("4k", "high"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "-init_hw_device qsv=hw -filter_hw_device hw",
         (
             "-vf fps=source_fps,format=nv12,hwupload=extra_hw_frames=64,"
-            "scale_qsv=format=nv12 -c:v h264_qsv -global_quality 20 -bf 3 "
+            "scale_qsv=w=-2:h=min(ih\\,2160):format=nv12 -c:v h264_qsv -global_quality 20 -bf 3 "
             "-look_ahead 1 -look_ahead_depth 40 -g 60"
         ),
-        id="qsv-sw-plain-orig",
+        id="qsv-sw-plain-4k",
     ),
     pytest.param(
         "software",
         {"hw_pipeline": False, "deinterlace": True, "hdr": True},
-        ("1080p", "unknown"),
+        ("1080p", "medium"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "",
         (
@@ -2107,16 +2247,18 @@ _VIDEO_ARGS_CASES = [
             "zscale=t=bt709:m=bt709:r=tv,format=yuv420p,scale=-2:min(ih\\,1080),"
             "format=yuv420p -c:v libx264 -preset veryfast -crf 26 -bf 3 -g 60"
         ),
-        id="x264-deint-hdr-default-q",
+        id="x264-deint-hdr-medium",
     ),
     pytest.param(
         "software",
         {"hw_pipeline": False, "deinterlace": False, "hdr": False},
-        ("original", "medium"),
+        ("4k", "medium"),
         {"libplacebo": False, "vaapi_baseline_only": False},
         "",
-        ("-vf fps=source_fps,format=yuv420p -c:v libx264 -preset veryfast -crf 26 -bf 3 -g 60"),
-        id="x264-plain-orig",
+        (
+            "-vf fps=source_fps,scale=-2:min(ih\\,2160),format=yuv420p -c:v libx264 -preset veryfast -crf 26 -bf 3 -g 60"
+        ),
+        id="x264-plain-4k",
     ),
     pytest.param(
         "software",
@@ -2138,7 +2280,7 @@ def test_video_args_per_encoder_branch(
     monkeypatch: pytest.MonkeyPatch,
     hw: HwAccel,
     flags: dict[str, bool],
-    target: tuple[str, str],
+    target: tuple[cache.MaxResolution, cache.Quality],
     env: dict[str, bool],
     pre: str,
     post: str,
@@ -2152,7 +2294,7 @@ def test_video_args_per_encoder_branch(
         deinterlace=flags["deinterlace"],
         use_hw_pipeline=flags["hw_pipeline"],
         max_resolution=resolution,
-        quality=quality,
+        rate=quality,
         is_hdr=flags["hdr"],
     )
     assert (" ".join(actual_pre), " ".join(actual_post)) == (pre, post)
@@ -2163,7 +2305,7 @@ class TestVideoArgsUpscale:
         self,
         hw: str,
         *,
-        resolution: str = "1080p",
+        resolution: cache.MaxResolution = "1080p",
         allow_upscale: bool = True,
     ) -> tuple[list[str], str]:
         pre, post = _build_video_args(
@@ -2172,7 +2314,7 @@ class TestVideoArgsUpscale:
             deinterlace=False,
             use_hw_pipeline=True,
             max_resolution=resolution,
-            quality="high",
+            rate="high",
             allow_upscale=allow_upscale,
         )
         return pre, post[1]
@@ -2187,15 +2329,6 @@ class TestVideoArgsUpscale:
         pre, vf = self._args("nvenc+software")
         assert "-hwaccel" not in pre
         assert vf.endswith(f"model={engine},scale_cuda=w=-2:h=1080")
-
-    def test_unbounded_resolution_keeps_the_engine_output(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ):
-        engine = _enable_sr(monkeypatch, tmp_path)
-        _, vf = self._args("nvenc+software", resolution="original")
-        assert vf.endswith(f"model={engine}")
 
     def test_amf_never_upscales(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         _enable_sr(monkeypatch, tmp_path)
@@ -2226,7 +2359,7 @@ def test_missing_vaapi_device_warns(
         deinterlace=False,
         use_hw_pipeline=False,
         max_resolution="1080p",
-        quality="high",
+        rate="high",
     )
     assert "-hwaccel" not in pre
     assert [r.levelname for r in caplog.records] == ["WARNING"]
@@ -2243,7 +2376,16 @@ def test_missing_vaapi_device_warns(
 )
 def test_vod_read_pacing_applies_to_network_sources(url: str, paced: bool):
     assert (
-        "-readrate" in build_hls_ffmpeg_cmd(url, "software", "/output", True, input_args=())
+        "-readrate"
+        in build_hls_ffmpeg_cmd(
+            url,
+            "software",
+            "/output",
+            True,
+            input_args=(),
+            max_resolution="1080p",
+            rate="high",
+        )
     ) is paced
 
 
@@ -2275,7 +2417,7 @@ def _cropped(
     media: MediaInfo | None = None,
     *,
     hw: HwAccel = "software",
-    max_resolution: str = "1080p",
+    max_resolution: cache.MaxResolution = "1080p",
     crop: CropBox | None = SCOPE,
     is_vod: bool = True,
 ) -> list[str]:
@@ -2288,6 +2430,7 @@ def _cropped(
         max_resolution=max_resolution,
         input_args=(),
         crop=crop,
+        rate="high",
     )
 
 
@@ -2296,26 +2439,14 @@ def _vf(cmd: list[str]) -> str:
 
 
 class TestEncoderCrop:
-    def test_needs_a_box_a_frame_size_and_a_reencode(self):
-        assert encoder_crop(_letterboxed(), "1080p") == SCOPE
-        assert encoder_crop(None, "1080p") is None
-        assert encoder_crop(_letterboxed(crop=None), "1080p") is None
-        assert encoder_crop(_letterboxed(crop=CropBox()), "1080p") is None
-        assert encoder_crop(_letterboxed(width=0), "1080p") is None
-        # A stream copy keeps every pixel.
-        assert encoder_crop(_letterboxed(video_codec="h264"), "1080p") is None
-        assert encoder_crop(_letterboxed(video_codec="h264"), "720p") == SCOPE
-
-    @pytest.mark.parametrize("allow_upscale", [True, False])
-    def test_of_an_upscaled_source(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-        allow_upscale: bool,
-    ):
-        _enable_sr(monkeypatch, tmp_path)
-        crop = encoder_crop(_letterboxed(video_codec="h264"), "1080p", allow_upscale=allow_upscale)
-        assert crop == (SCOPE if allow_upscale else None)
+    def test_needs_a_box_and_a_frame_size(self):
+        assert encoder_crop(_letterboxed()) == SCOPE
+        assert encoder_crop(None) is None
+        assert encoder_crop(_letterboxed(crop=None)) is None
+        assert encoder_crop(_letterboxed(crop=CropBox())) is None
+        assert encoder_crop(_letterboxed(width=0)) is None
+        # Bars are cut even from video that could be copied: a copy keeps them.
+        assert encoder_crop(_letterboxed(video_codec="h264")) == SCOPE
 
 
 class TestCrop:
@@ -2337,6 +2468,8 @@ class TestCrop:
             source=_letterboxed(video_codec="h264", crop=None),
             input_args=(),
             crop=SCOPE,
+            max_resolution="1080p",
+            rate="high",
         )
         assert _vf(cmd).startswith("fps=source_fps,crop=1920:800:0:140,")
 
@@ -2354,6 +2487,8 @@ class TestCrop:
                 media_info=media,
                 input_args=(),
                 crop=SCOPE,
+                max_resolution="1080p",
+                rate="high",
             )
 
     @pytest.mark.parametrize(
@@ -2362,10 +2497,14 @@ class TestCrop:
             ("1080p", "1920:800"),
             ("720p", "1280:534"),
             ("480p", "854:356"),
-            ("original", "1920:800"),
+            ("4k", "1920:800"),
         ],
     )
-    def test_the_picture_fits_the_resolution_s_16_9_frame(self, max_resolution: str, scale: str):
+    def test_the_picture_fits_the_resolution_s_16_9_frame(
+        self,
+        max_resolution: cache.MaxResolution,
+        scale: str,
+    ):
         """A 1080p cap is 1920x1080: a wide picture is never made taller than it was."""
         assert _vf(_cropped(max_resolution=max_resolution)) == (
             f"fps=source_fps,crop=1920:800:0:140,scale={scale},format=yuv420p"
@@ -2375,22 +2514,22 @@ class TestCrop:
         media = _letterboxed(width=1280, height=720)
         assert (
             _vf(_cropped(media))
-            == "fps=source_fps,crop=1280:536:0:92,scale=1280:536,format=yuv420p"
+            == "fps=source_fps,crop=1280:532:0:94,scale=1280:532,format=yuv420p"
         )
 
     def test_interlaced_crops_keep_whole_field_pairs(self):
         media = _letterboxed(crop=None, interlaced=True)
         cmd = _cropped(media, crop=CropBox(top=0.125, height=0.75))
-        assert _vf(cmd).startswith("fps=source_fps,crop=1920:816:0:132,yadif=0:-1:1,")
+        assert _vf(cmd).startswith("fps=source_fps,crop=1920:808:0:136,yadif=0:-1:1,")
 
     @pytest.mark.parametrize(
         ("max_resolution", "size"),
-        [("720p", "1280:534"), ("1080p", "1920:800"), ("original", "1920:800")],
+        [("720p", "1280:534"), ("1080p", "1920:800"), ("4k", "1920:800")],
     )
     def test_cuda_frames_crop_at_an_explicit_size(
         self,
         fake_run: FakeRun,
-        max_resolution: str,
+        max_resolution: cache.MaxResolution,
         size: str,
     ):
         _gpu(fake_run)
@@ -2402,9 +2541,7 @@ class TestCrop:
         assert "-hwaccel" in cmd
         # scale_cuda sizes from the uncropped frame, so -2 would squash the picture.
         assert _vf(cmd) == (
-            f"fps=source_fps,yadif_cuda=0:-1:1,crop=1920:804:0:136,scale_cuda={size}:format=nv12"
-            if False
-            else f"fps=source_fps,yadif_cuda=0:-1:1,crop=1920:800:0:140,scale_cuda={size}:format=nv12"
+            f"fps=source_fps,yadif_cuda=0:-1:1,crop=1920:800:0:140,scale_cuda={size}:format=nv12"
         )
 
     @pytest.mark.parametrize(
@@ -2440,11 +2577,11 @@ class TestCropUpscale:
     ):
         engine = _enable_sr(monkeypatch, tmp_path)
         cmd = _cropped(_letterboxed(width=1280, height=720), hw="nvenc+software")
-        # The 1280x536 picture pads into the 1280x720 engine and is cut out again.
+        # The 1280x532 picture pads into the 1280x720 engine and is cut out again.
         assert _vf(cmd) == (
-            "fps=source_fps,crop=1280:536:0:92,scale=1280:536,pad=1280:720:0:92,format=rgb24,"
+            "fps=source_fps,crop=1280:532:0:94,scale=1280:532,pad=1280:720:0:94,format=rgb24,"
             f"hwupload,dnn_processing=dnn_backend=tensorrt:model={engine},"
-            "crop=2560:1072:0:184,scale_cuda=w=1920:h=804"
+            "crop=2560:1064:0:188,scale_cuda=w=1920:h=798"
         )
 
     def test_a_4_3_frame_upscales_without_pillars(
@@ -2497,7 +2634,7 @@ def _probed_size(path: Path) -> list[str]:
 @pytest.mark.parametrize(("max_resolution", "size"), [("1080p", "1920,800"), ("720p", "1280,534")])
 def test_letterboxed_source_encodes_without_its_bars(
     tmp_path: Path,
-    max_resolution: str,
+    max_resolution: cache.MaxResolution,
     size: str,
 ):
     source = tmp_path / "bars.mp4"
@@ -2509,15 +2646,18 @@ def test_letterboxed_source_encodes_without_its_bars(
             "-f",
             "lavfi",
             "-i",
-            "color=black:s=1920x1080:r=10:d=4,drawbox=x=0:y=140:w=1920:h=800:c=white:t=fill",
+            # One second: the frame size is all it checks.
+            "color=black:s=1920x1080:r=5:d=1,drawbox=x=0:y=140:w=1920:h=800:c=white:t=fill",
             "-f",
             "lavfi",
             "-i",
             "anullsrc=r=48000:cl=stereo",
             "-t",
-            "4",
+            "1",
             "-c:v",
             "libx264",
+            "-preset",
+            "ultrafast",
             "-c:a",
             "aac",
             str(source),
@@ -2533,6 +2673,7 @@ def test_letterboxed_source_encodes_without_its_bars(
         max_resolution=max_resolution,
         input_args=(),
         crop=SCOPE,
+        rate="high",
     )
     subprocess.run(cmd, check=True)
     assert _probed_size(tmp_path / "seg000.ts") == [size]

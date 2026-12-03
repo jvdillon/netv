@@ -371,13 +371,13 @@ def test_dials_only_the_internet_reads_a_fetch_s_pinned_handlers(monkeypatch: py
 def test_played_url_reads_a_player_page_that_hides_it():
     auth.create_user("ann", "pw")
     url = "http://up/movie/u/p/9.mkv"
-    ref = auth.stream_ref("ann", url)
+    ref = auth.stream_ref("ann", url, source_id="")
     page = f'streamRef: "{ref}",\ndirectUrl: "/direct/{ref}/stream.mkv",'
     assert testing.played_url(page) == url
     # A page that shows the URL, or whose two refs disagree, fails.
     with pytest.raises(ValueError, match="shows the upstream URL"):
         testing.played_url(page + url)
-    other = auth.stream_ref("ann", "http://up/other.mkv")
+    other = auth.stream_ref("ann", "http://up/other.mkv", source_id="")
     with pytest.raises(ValueError, match="different streams"):
         testing.played_url(page.replace(f"/direct/{ref}/", f"/direct/{other}/"))
     with pytest.raises(ValueError, match="Not a player page"):

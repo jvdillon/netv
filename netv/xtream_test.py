@@ -15,8 +15,11 @@ from netv.xtream import (
     category_ids,
     credentials_path,
     list_field,
-    live_stream_url,
     record_field,
+    split_id,
+    tag_categories,
+    tagged_category_id,
+    tagged_id,
     text_field,
 )
 
@@ -29,20 +32,36 @@ def test_credentials_path_keeps_each_credential_one_segment():
 
 
 @pytest.mark.parametrize(
-    ("stream_id", "source_url"),
-    [("src1_42", "http://up.test/"), ("42", "http://up.test")],
+    ("source_id", "upstream"),
+    [("src_1794179419_0", "42"), ("a", "index.m3u8~2"), ("ota", "v2.1")],
 )
-def test_live_stream_url_uses_upstream_id_and_encoded_credentials(
-    stream_id: str,
-    source_url: str,
-):
-    stream: ProviderRecord = {
-        "stream_id": stream_id,
-        "source_url": source_url,
-        "source_username": "u/1",
-        "source_password": "p#",
-    }
-    assert live_stream_url(stream) == "http://up.test/live/u%2F1/p%23/42.m3u8"
+def test_split_id_inverts_tagged_id(source_id: str, upstream: str):
+    tagged = tagged_id(source_id, upstream)
+    assert tagged == f"{source_id}:{upstream}"
+    assert split_id(tagged) == (source_id, upstream)
+    # Tagging is idempotent, so a record read twice keeps one tag.
+    assert tagged_id(source_id, tagged) == tagged
+
+
+@pytest.mark.parametrize(
+    ("category_id", "tagged"),
+    [(4, "src_1_0_4"), ("news", "src_1_0_news"), ("src_1_0_news", "src_1_0_news"), ("", "")],
+)
+def test_tagged_category_id_prefixes_the_source_once(category_id: str | int, tagged: str):
+    assert tagged_category_id("src_1_0", category_id) == tagged
+
+
+def test_tag_categories_tags_a_record_s_category_and_its_list():
+    record: ProviderRecord = {"stream_id": 1, "category_id": 4, "category_ids": [4, "a_5"]}
+    tag_categories(record, "a")
+    assert record == {"stream_id": 1, "category_id": "a_4", "category_ids": ["a_4", "a_5"]}
+
+
+def test_split_id_of_an_untagged_id_names_no_source():
+    assert split_id("42") == ("", "42")
+    assert tagged_id("src", 42) == "src:42"
+    # A listing without an id stays without one.
+    assert tagged_id("src", "") == ""
 
 
 class TestXtreamClient:

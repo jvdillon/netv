@@ -153,7 +153,9 @@ class TestSettingsFile:
         _save(SOURCE)
         stored = json.loads(settings_file.read_text())["sources"][0]
         assert {k: stored.get(k) for k in SOURCE} == SOURCE
-        assert sorted(p.name for p in settings_file.parent.iterdir()) == ["server_settings.json"]
+        # No key file appears; the settings writers' lock file is hidden.
+        shown = sorted(p.name for p in settings_file.parent.iterdir() if not p.name.startswith("."))
+        assert shown == ["server_settings.json"]
 
     @pytest.mark.usefixtures("key")
     def test_saved_file_holds_no_plain_credentials(self, settings_file: Path):

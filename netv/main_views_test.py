@@ -10,10 +10,12 @@ from typing import SupportsIndex, TypedDict, override
 from urllib import error, parse
 
 import asyncio
+import contextlib
 import json
 import logging
 import pathlib
 import re
+import sqlite3
 import sys
 import time
 
@@ -35,6 +37,7 @@ from netv import (
     m3u as m3u_module,
     main,
     main_test,
+    migrate,
     playlists,
     testing,
     util,
@@ -59,7 +62,7 @@ from netv.testing import (
     install_threads,
     install_web,
 )
-from netv.xtream import ProviderRecord, XtreamClient
+from netv.xtream import ProviderRecord
 
 
 mock_deps = main_test.mock_deps
@@ -172,13 +175,8 @@ def _add_program(title: str, start: float, stop: float, source_id: str = "src1")
 
 
 def _titles_by_source() -> list[tuple[str, str]]:
-    now = time.time()
-    programs = epg.get_programs_in_range(
-        "ch1",
-        datetime.fromtimestamp(now - 86_400, timezone.utc),
-        datetime.fromtimestamp(now + 86_400, timezone.utc),
-    )
-    return sorted((p.source_id, p.title) for p in programs)
+    rows = db.connection().execute("SELECT source_id, title FROM programs WHERE channel_id = 'ch1'")
+    return sorted((str(source_id), str(title)) for source_id, title in rows)
 
 
 def _now() -> float:
@@ -234,7 +232,6 @@ def test_source_refresh_live_replaces_only_that_source(
     other_stream: ProviderRecord = {"stream_id": "o", "source_id": "other"}
     store["live_categories"] = [other_cat, {"source_id": "s1"}]
     store["live_streams"] = [other_stream, {"source_id": "s1"}]
-    store["epg_urls"] = [("http://o", 10, "other"), ("http://old", 10, "s1")]
     web.routes[_api("http://up", "get_live_categories")] = _json([{"category_id": "n"}])
     web.routes[_api("http://up", "get_live_streams")] = _json(
         [{"stream_id": "n", "category_id": "7"}],
@@ -243,37 +240,32 @@ def test_source_refresh_live_replaces_only_that_source(
     assert response.json() == {"status": "started", "key": "s1_live"}
     new_cat: ProviderRecord = {"category_id": "s1_n", "source_id": "s1"}
     new_stream: ProviderRecord = {
-        "stream_id": "n",
+        "stream_id": "s1:n",
         "category_id": "7",
         "source_id": "s1",
         "source_type": "xtream",
-        "source_url": "http://up",
-        "source_username": "u",
-        "source_password": "p",
         "category_ids": ["s1_7"],
     }
     guide = "http://up/xmltv.php?username=u&password=p"
-    expected_epg = [("http://o", 10, "other")] + ([(guide, 30, "s1")] if epg_enabled else [])
     assert store["live_categories"] == [other_cat, new_cat]
     assert store["live_streams"] == [other_stream, new_stream]
-    assert store["epg_urls"] == expected_epg
     cached = m3u_module.cached_live_data()
     assert cached is not None
-    assert cached[0] == {
-        "cats": [other_cat, new_cat],
-        "streams": [other_stream, new_stream],
-        "epg_urls": expected_epg,
-    }
-    assert cache_module.get_sources()[0].epg_url == guide
+    assert cached[0] == {"cats": [other_cat, new_cat], "streams": [other_stream, new_stream]}
+    # Its guide URL names the account: built from the settings, never saved.
+    assert cache_module.get_sources()[0].epg_url == ""
+    assert m3u_module.epg_urls() == ([(guide, 30, "s1")] if epg_enabled else [])
     assert "s1_live" not in refresh_flags
 
 
 @pytest.mark.parametrize(
-    ("source", "fetched_url"),
+    ("source", "fetched_urls"),
     [
-        (_source("s1", "xtream", epg_url="http://guide"), "http://guide"),
-        (_source("s1", "epg"), "http://up"),
-        (_source("s1", "m3u"), None),
+        (_source("s1", "xtream", epg_url="http://guide"), ["http://guide"]),
+        (_source("s1", "epg"), ["http://up"]),
+        # An M3U source whose advertised guide was never saved is asked for it.
+        (_source("s1", "m3u"), ["http://up", "http://detected"]),
+        (_source("s1", "xtream", epg_url="http://guide", epg_enabled=False), []),
     ],
 )
 def test_source_refresh_epg(
@@ -283,22 +275,23 @@ def test_source_refresh_epg(
     threads: ThreadRecorder,
     web: FakeWeb,
     source: SourceConfig,
-    fetched_url: str | None,
+    fetched_urls: list[str],
 ):
     del threads, guide_db
     now = _now()
     _use_sources(source)
-    _add_program("Old", now - 600, now + 600, "s1")
-    _add_program("Kept", now - 600, now + 600, "other")
-    if fetched_url is not None:
-        web.routes[fetched_url] = _xmltv(("New", now, now + 600))
+    _add_program("Earlier", now - 1200, now - 600, "s1")
+    _add_program("Old", now, now + 600, "s1")
+    _add_program("Kept", now, now + 600, "other")
+    if source["type"] == "m3u":
+        web.routes["http://up"] = FakeResponse(b'#EXTM3U url-tvg="http://detected"\n')
+    if fetched_urls:
+        web.routes[fetched_urls[-1]] = _xmltv(("New", now, now + 600))
     auth_client.post("/settings/refresh/s1/epg")
-    if fetched_url is not None:
-        assert _titles_by_source() == [("other", "Kept"), ("s1", "New")]
-        assert [(f.url, f.timeout) for f in web.fetches] == [(fetched_url, 120)]
-    else:
-        assert _titles_by_source() == [("other", "Kept"), ("s1", "Old")]
-        assert web.fetches == []
+    # The refetched schedule replaces the old one; earlier listings stay for catch-up.
+    current = "New" if fetched_urls else "Old"
+    assert _titles_by_source() == [("other", "Kept"), ("s1", "Earlier"), ("s1", current)]
+    assert web.urls == fetched_urls
     assert not refresh_flags
 
 
@@ -336,11 +329,11 @@ def test_source_refresh_vod_merges_and_drops_file_cache(
     assert cached[0] == {
         "cats": [
             {"category_id": "o", "source_id": "other"},
-            {"category_id": "n", "source_id": "s1"},
+            {"category_id": "s1_n", "source_id": "s1"},
         ],
         "streams": [
             {"stream_id": "o", "source_id": "other"},
-            {"stream_id": 1, "source_id": "s1"},
+            {"stream_id": "s1:1", "source_id": "s1"},
         ],
     }
 
@@ -356,7 +349,6 @@ def test_source_refresh_m3u(
     store = cache_module.get_cache()
     store["live_categories"] = [{"source_id": "s1"}]
     store["live_streams"] = [{"source_id": "s1"}, {"source_id": "other"}]
-    store["epg_urls"] = [("http://o", 10, "other")]
     web.routes["http://up"] = FakeResponse(
         b'#EXTM3U url-tvg="http://detected"\n'
         b'#EXTINF:-1 group-title="News",One\n'
@@ -381,7 +373,7 @@ def test_source_refresh_m3u(
     ]
     cached = m3u_module.cached_live_data()
     assert cached is not None
-    assert cached[0]["epg_urls"] == [("http://o", 10, "other")]
+    assert cached[0]["streams"] == store["live_streams"]
 
 
 def test_source_refresh_failure_clears_flag(
@@ -659,7 +651,7 @@ _SHOW: ProviderRecord = {
 }
 
 
-def _probe_stats(series_id: int, name: str, *episode_ids: int) -> SeriesProbeStats:
+def _probe_stats(series_id: str, name: str, *episode_ids: int) -> SeriesProbeStats:
     return {
         "series_id": series_id,
         "name": name,
@@ -684,7 +676,7 @@ def test_probe_cache_route_names_series(
     monkeypatch.setattr(
         probe,
         "_series_probe_cache",
-        {1: {"name": "", "mru": None, "episodes": {11: (1.0, media, [])}}},
+        {"s1:1": {"name": "", "mru": None, "episodes": {11: (1.0, media, [])}}},
     )
     web.routes[_api("http://up", "get_series_info", series_id=1)] = _json(_SHOW)
     response = auth_client.get("/settings/probe-cache")
@@ -698,22 +690,25 @@ def test_probe_cache_route_names_series(
 
 def test_enrich_probe_cache_names_series_and_episodes(web: FakeWeb):
     stats = [
-        _probe_stats(1, "", 11, 99),
-        _probe_stats(2, "", 21),
-        _probe_stats(3, "Known"),
-        _probe_stats(4, "Preserved", 11),
+        _probe_stats("s0:1", "", 11, 99),
+        _probe_stats("s0:2", "", 21),
+        _probe_stats("s0:3", "Known"),
+        _probe_stats("s0:4", "Preserved", 11),
+        # A series of a source no longer configured keeps what the cache knows.
+        _probe_stats("gone:5", "Gone", 11),
     ]
     urls = [_api("http://up", "get_series_info", series_id=i) for i in (1, 2, 4)]
     web.routes.update({urls[0]: _json(_SHOW), urls[1]: RuntimeError("down"), urls[2]: _json(_SHOW)})
-    client = XtreamClient(base_url="http://up", username="u", password="p")
-    data = main._enrich_probe_cache_stats(stats, client)
+    # The series are not in the catalog: each id names the source serving it.
+    _use_sources(_source("s0", "xtream", url="http://up"))
+    data = main._enrich_probe_cache_stats(stats)
     named = {"episode_id": 11, "duration": 60.0, "subtitle_count": 0, "name": "S01E02 Pilot"}
-    assert [entry["name"] for entry in data] == ["Show", "", "Known", "Preserved"]
+    assert [entry["name"] for entry in data] == ["Show", "", "Known", "Preserved", "Gone"]
     assert data[0]["episodes"] == [named, {"episode_id": 99, "duration": 60.0, "subtitle_count": 0}]
     assert data[1]["episodes"] == [{"episode_id": 21, "duration": 60.0, "subtitle_count": 0}]
     assert data[3]["episodes"] == [named]
     assert web.urls == urls
-    assert [(cache_module.CACHE_DIR / f"series_info_{i}.json").exists() for i in (1, 2, 4)] == [
+    assert [(cache_module.CACHE_DIR / f"series_info_s0_{i}.json").exists() for i in (1, 2, 4)] == [
         True,
         False,
         True,
@@ -724,12 +719,12 @@ def test_clear_series_mru(auth_client: TestClient, monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(
         probe,
         "_series_probe_cache",
-        {7: {"name": "Show", "mru": 3, "episodes": {}}},
+        {"s:7": {"name": "Show", "mru": 3, "episodes": {}}},
     )
-    assert auth_client.post("/settings/probe-cache/clear-mru/7").json() == {"ok": True}
-    assert probe._series_probe_cache == {7: {"name": "Show", "episodes": {}}}
+    assert auth_client.post("/settings/probe-cache/clear-mru/s:7").json() == {"ok": True}
+    assert probe._series_probe_cache == {"s:7": {"name": "Show", "episodes": {}}}
     saved = json.loads((cache_module.CACHE_DIR / "series_probe_cache.json").read_text())
-    assert saved["7"]["mru"] is None
+    assert saved["s:7"]["mru"] is None
 
 
 def test_clear_data_cache(auth_client: TestClient):
@@ -1016,10 +1011,24 @@ def test_lan_only_users_sign_in_and_stay_signed_in_only_from_home(auth_client: T
     assert refused.headers.get("set-cookie") is None
     assert "works only at home" in away.get("/login?error=invalid").text
     # And each counts toward the address's limit.
-    assert len(main._login_attempts["8.8.8.8"]) == 2
+    assert len(main._login_guard._clients["8.8.8.8"]) == 2
 
     assert auth_client.post("/settings/users/lan/kid").status_code == 200
     assert away.get("/settings", follow_redirects=False).status_code == 200
+
+
+def test_a_sign_in_clears_its_addresses_failures(auth_client: TestClient):
+    del auth_client
+    away = TestClient(main.app, client=("8.8.8.8", 5000))
+    wrong = {"username": "testuser", "password": "wrong"}
+    right = {"username": "testuser", "password": "testpass123"}
+    for _ in range(9):
+        away.post("/login", data=wrong)
+    assert away.post("/login", data=right, follow_redirects=False).headers["location"] == "/"
+    # Typos before a sign-in no longer count toward the address's limit.
+    for _ in range(9):
+        away.post("/login", data=wrong)
+    assert away.post("/login", data=right, follow_redirects=False).headers["location"] == "/"
 
 
 def test_an_account_guessed_from_many_addresses_is_locked_only_from_away(
@@ -1037,10 +1046,9 @@ def test_an_account_guessed_from_many_addresses_is_locked_only_from_away(
     home = TestClient(main.app, client=("192.168.1.2", 5000))
     assert home.post("/login", data=right, follow_redirects=False).headers["location"] == "/"
     # And failures at home never count against it.
-    assert "account:testuser" in main._login_attempts
     for _ in range(3):
         home.post("/login", data=wrong)
-    assert len(main._login_attempts["account:testuser"]) == 20
+    assert len(main._login_guard._accounts["testuser"]) == 20
 
 
 def test_admins_name_the_home_network(auth_client: TestClient):
@@ -1247,16 +1255,16 @@ def test_unavailable_channel_keeps_only_saved_fields():
 
 
 def test_vod_details_without_client_keeps_movie():
-    movie: ProviderRecord = {"stream_id": 5}
-    assert asyncio.run(main._with_vod_details(movie, "s1", 5)) is movie
+    movie: ProviderRecord = {"stream_id": "s1:5"}
+    assert asyncio.run(main._with_vod_details(movie)) is movie
 
 
 def test_vod_details_without_info_keeps_movie(web: FakeWeb):
     _use_sources(_source("s1", "xtream"))
     url = _api("http://up", "get_vod_info", vod_id=5)
     web.routes[url] = _json({"info": {}})
-    movie: ProviderRecord = {"stream_id": 5}
-    assert asyncio.run(main._with_vod_details(movie, "s1", 5)) is movie
+    movie: ProviderRecord = {"stream_id": "s1:5"}
+    assert asyncio.run(main._with_vod_details(movie)) is movie
     assert web.urls == [url]
 
 
@@ -1428,11 +1436,8 @@ def test_api_settings_saves_each_field(auth_client: TestClient):
         "transcode_mode": "always",
         "transcode_hw": "software",
         "vod_transcode_cache_mins": 30,
-        "probe_live": False,
         "probe_movies": False,
         "probe_series": False,
-        "vod_order": ["2", "1"],
-        "series_order": ["3"],
     }
     response = auth_client.post("/api/settings", json=update)
     assert response.json() == {"status": "ok"}
@@ -1440,13 +1445,25 @@ def test_api_settings_saves_each_field(auth_client: TestClient):
     assert {key: saved.get(key) for key in update} == update
 
 
+def test_both_settings_writers_keep_minutes_non_negative(auth_client: TestClient):
+    """The API saves a negative cache time as the form does: as none."""
+    auth_client.post("/api/settings", json={"vod_transcode_cache_mins": -5})
+    assert cache_module.load_server_settings()["vod_transcode_cache_mins"] == 0
+
+
 def test_api_settings_rejects_mistyped_field(auth_client: TestClient):
     before = cache_module.load_server_settings()
-    response = auth_client.post("/api/settings", json={"probe_live": "yes"})
+    response = auth_client.post("/api/settings", json={"probe_movies": "yes"})
     assert response.status_code == 400
     detail = main_test._body(response, main_test._Detail)["detail"]
     assert detail.startswith("Invalid settings: ")
     assert cache_module.load_server_settings() == before
+
+
+def test_live_probing_is_no_setting(auth_client: TestClient):
+    """Every live start probes its relay's first keyframe: nothing can switch it off."""
+    assert 'name="probe_live"' not in auth_client.get("/settings").text
+    assert "probe_live" not in auth_client.get("/api/settings").text
 
 
 def test_category_filter_rejects_non_text_ids(auth_client: TestClient):
@@ -1517,23 +1534,6 @@ def test_next_epg_event(monkeypatch: pytest.MonkeyPatch):
 
     assert asyncio.run(run()) == ("epg_ready", None)
     assert clock.sleeps == [1]
-
-
-def test_rate_limit_drops_expired_ip(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(main, "_login_attempts", {"1.1.1.1": [0.0]})
-    main._check_rate_limit("1.1.1.1")
-    assert "1.1.1.1" not in main._login_attempts
-
-
-def test_rate_limit_prunes_stale_ips_and_blocks(monkeypatch: pytest.MonkeyPatch):
-    now = time.time()
-    attempts: dict[str, list[float]] = {f"ip{i}": [0.0] for i in range(1001)}
-    attempts["2.2.2.2"] = [now] * 10
-    monkeypatch.setattr(main, "_login_attempts", attempts)
-    with pytest.raises(HTTPException) as exc:
-        main._check_rate_limit("2.2.2.2")
-    assert exc.value.status_code == 429
-    assert len(main._login_attempts) == 902
 
 
 def test_fetch_all_epg_sums_successes_and_prunes(
@@ -1658,15 +1658,13 @@ def test_guide_background_load_fetches_guide(
 ):
     del guide_db, threads
     now = _now()
-    cache_module.save_file_cache(
-        "live_data",
-        {"cats": [{"category_id": "c"}], "streams": [], "epg_urls": [["http://g", 5, "s"]]},
-    )
+    cache_module.save_file_cache("live_data", {"cats": [{"category_id": "c"}], "streams": []})
+    _use_sources({"id": "s", "name": "S", "type": "epg", "url": "http://g"})
     web.routes["http://g"] = _xmltv(("P", now, now + 60))
     main._start_guide_background_load()
     store = cache_module.get_cache()
     assert store.get("live_categories") == [{"category_id": "c"}]
-    assert store.get("epg_urls") == [("http://g", 5, "s")]
+    assert web.urls == ["http://g"]
     assert "epg_error" not in store
     assert epg.get_program_count() == 1
     assert "guide_load" not in refresh_flags
@@ -1679,7 +1677,7 @@ def test_guide_background_load_records_guide_error(
 ):
     del threads
     monkeypatch.setattr(db, "_path", None)
-    cache_module.save_file_cache("live_data", {"cats": [], "streams": [], "epg_urls": []})
+    cache_module.save_file_cache("live_data", {"cats": [], "streams": []})
     main._start_guide_background_load()
     assert cache_module.get_cache().get("epg_error") == "Database not initialized"
     assert "guide_load" not in refresh_flags
@@ -1732,13 +1730,145 @@ def test_live_player_info_uses_source_settings(guide_db: None):
     ]
     _use_sources(_source("src1", "xtream", deinterlace_fallback=False))
     _add_program("Now", now - 60, now + 60)
-    info = main._get_live_player_info("src1_42")
-    assert info.url == "http://upstream.test/live/user/pass/42.m3u8"
+    info = main._get_live_player_info("src1:42")
+    # The source's address and account as configured now.
+    assert info.url == "http://up/live/u/p/42.m3u8"
     assert info.is_m3u is False
     assert info.deinterlace_fallback is False
     assert info.category_ids == ["1"]
     assert info.catchup_days == 2
     assert (info.program_title, info.program_start, info.program_end) == ("Now", now - 60, now + 60)
+
+
+def _two_providers_numbering_alike() -> None:
+    """Sources a and b each list a channel, a movie and a series numbered 7."""
+    _use_sources(_source("a", "xtream", url="http://a"), _source("b", "xtream", url="http://b"))
+    store = cache_module.get_cache()
+    store["live_streams"] = [
+        {"stream_id": "a:7", "name": "A7", "source_id": "a", "source_type": "xtream"},
+        {"stream_id": "b:7", "name": "B7", "source_id": "b", "source_type": "xtream"},
+    ]
+    store["vod_categories"] = []
+    store["vod_streams"] = [
+        {"stream_id": "a:7", "name": "Heat", "source_id": "a", "container_extension": "mkv"},
+        {"stream_id": "b:7", "name": "Alien", "source_id": "b", "container_extension": "mp4"},
+    ]
+    store["series_categories"] = []
+    store["series"] = [
+        {"series_id": "a:7", "name": "Show A", "source_id": "a"},
+        {"series_id": "b:7", "name": "Show B", "source_id": "b"},
+    ]
+
+
+def test_ids_two_providers_share_play_from_their_own_source(guide_db: None, web: FakeWeb):
+    del guide_db
+    imdb.init()
+    _two_providers_numbering_alike()
+    web.routes[_api("http://b", "get_series_info", series_id=7)] = _json(
+        {"info": {"name": "Show B"}, "episodes": {"1": [{"id": "99", "episode_num": 1}]}},
+    )
+    assert main._get_live_player_info("b:7").url == "http://b/live/u/p/7.m3u8"
+    movie = main._get_movie_player_info("b:7")
+    assert (movie.url, movie.source_id) == ("http://b/movie/u/p/7.mp4", "b")
+    episode, _ = main._get_series_player_info("99", "b:7")
+    assert (episode.url, episode.source_id, episode.channel_name) == (
+        "http://b/series/u/p/99.mkv",
+        "b",
+        "Show B",
+    )
+    # The provider is asked with its own id.
+    assert _api("http://b", "get_series_info", series_id=7) in web.urls
+
+
+def test_detail_pages_take_source_tagged_ids(
+    guide_db: None,
+    auth_client: TestClient,
+    web: FakeWeb,
+):
+    del guide_db
+    imdb.init()
+    _two_providers_numbering_alike()
+    web.routes[_api("http://b", "get_series_info", series_id=7)] = _json(
+        {"info": {"name": "Show B"}, "episodes": {}},
+    )
+    movie = auth_client.get("/movie/b:7")
+    assert movie.status_code == 200
+    assert "Alien" in movie.text
+    assert "Heat" not in movie.text
+    series = auth_client.get("/series/b:7")
+    assert series.status_code == 200
+    assert "Show B" in series.text
+
+
+@pytest.mark.parametrize("page", ["/vod", "/series"])
+def test_categories_two_providers_number_alike_list_apart(
+    guide_db: None,
+    auth_client: TestClient,
+    page: str,
+):
+    del guide_db
+    imdb.init()
+    _use_sources(_source("a", "xtream", url="http://a"), _source("b", "xtream", url="http://b"))
+    cats: list[ProviderRecord] = [
+        {"category_id": "a_1", "category_name": "Action", "source_id": "a"},
+        {"category_id": "b_1", "category_name": "Comedy", "source_id": "b"},
+    ]
+    id_field = "stream_id" if page == "/vod" else "series_id"
+    items: list[ProviderRecord] = [
+        {id_field: "a:7", "name": "Heat", "source_id": "a", "category_id": "a_1"},
+        {id_field: "b:8", "name": "Alien", "source_id": "b", "category_id": "b_1"},
+    ]
+    store = cache_module.get_cache()
+    if page == "/vod":
+        store["vod_categories"], store["vod_streams"] = cats, items
+    else:
+        store["series_categories"], store["series"] = cats, items
+    cards = f"/api{page}/cards"
+    for path in (f"{page}?category=b_1&sort=alpha", f"{cards}?category=b_1&sort=alpha"):
+        response = auth_client.get(path)
+        assert response.status_code == 200, path
+        assert "Alien" in response.text and "Heat" not in response.text, path
+
+
+def test_a_link_issued_before_ids_named_their_source_still_plays(auth_client: TestClient):
+    _two_providers_numbering_alike()
+    # As an earlier release cached the catalog: bare ids, b's listing of movie 7 first.
+    cache_module.save_file_cache(
+        "vod_data",
+        {
+            "cats": [],
+            "streams": [{"stream_id": 7, "source_id": "b"}, {"stream_id": 7, "source_id": "a"}],
+        },
+    )
+    with contextlib.closing(sqlite3.connect(cache_module.CACHE_DIR / "epg.db")) as conn, conn:
+        conn.execute(
+            "CREATE TABLE play_links (link TEXT PRIMARY KEY, kind TEXT NOT NULL,"
+            " stream_id TEXT NOT NULL, series_id INTEGER NOT NULL)",
+        )
+        conn.execute("INSERT INTO play_links VALUES ('oldlink001', 'movie', '7', 0)")
+    for _ in range(2):  # Once is enough; again changes nothing.
+        migrate.run()
+    db.close()
+    epg.init(cache_module.CACHE_DIR)
+    response = auth_client.get("/play/oldlink001")
+    assert response.status_code == 200
+    assert testing.played_url(response.text) == "http://b/movie/u/p/7.mp4"
+    target = main._play_target("oldlink001")
+    assert (target.kind, target.stream_id, target.series_id) == ("movie", "b:7", "")
+
+
+def test_old_player_paths_take_the_source_that_served_them(auth_client: TestClient):
+    _two_providers_numbering_alike()
+    cache_module.save_file_cache(
+        "series_data",
+        {
+            "cats": [],
+            "series": [{"series_id": 7, "source_id": "b"}, {"series_id": 7, "source_id": "a"}],
+        },
+    )
+    response = auth_client.get("/play/series/99?series_id=7", follow_redirects=False)
+    target = main._play_target(response.headers["location"].removeprefix("/play/"))
+    assert (target.kind, target.stream_id, target.series_id) == ("series", "99", "b:7")
 
 
 def test_live_player_info_direct_url_and_source_defaults(guide_db: None):
@@ -1796,13 +1926,13 @@ def test_movie_player_info_without_client():
 @pytest.mark.usefixtures("guide_db")
 def test_movie_player_info(web: FakeWeb, movie: ProviderRecord, name: str, desc: str):
     imdb.init()
-    cache_module.get_cache()["vod_streams"] = [{"stream_id": 5, "source_id": "s1"}]
+    cache_module.get_cache()["vod_streams"] = [{"stream_id": "s1:5", "source_id": "s1"}]
     _use_sources(
         _source("s0", "xtream", url="http://zero"),
         _source("s1", "xtream", url="http://x"),
     )
     web.routes[_api("http://x", "get_vod_info", vod_id=5)] = _json(movie)
-    info = main._get_movie_player_info("5")
+    info = main._get_movie_player_info("s1:5")
     assert info.url == "http://x/movie/u/p/5.mkv"
     assert info.source_id == "s1"
     assert (info.channel_name, info.program_desc) == (name, desc)
@@ -1810,10 +1940,10 @@ def test_movie_player_info(web: FakeWeb, movie: ProviderRecord, name: str, desc:
 
 def test_movie_player_info_plays_the_catalog_s_container(web: FakeWeb):
     cache_module.get_cache()["vod_streams"] = [
-        {"stream_id": 5, "source_id": "s0", "container_extension": "mp4"},
+        {"stream_id": "s0:5", "source_id": "s0", "container_extension": "mp4"},
     ]
     _use_sources(_source("s0", "xtream", url="http://x"))
-    info = main._get_movie_player_info("5")
+    info = main._get_movie_player_info("s0:5")
     assert info.url == "http://x/movie/u/p/5.mp4"
     assert info.channel_name == ""
     assert web.urls == [_api("http://x", "get_vod_info", vod_id=5)]
@@ -1835,18 +1965,13 @@ _SERIES: ProviderRecord = {
 
 
 def test_series_player_info_without_client():
-    assert main._get_series_player_info("1", 0) == (PlayerInfo(), None)
+    assert main._get_series_player_info("1", "") == (PlayerInfo(), None)
 
 
-def test_series_player_info_without_series_id(web: FakeWeb):
-    cache_module.get_cache()["series"] = [{"series_id": 0, "source_id": "ignored"}]
-    _use_sources(
-        _source("s0", "xtream", url="http://x"),
-        _source("ignored", "xtream", url="http://ignored"),
-    )
-    info, next_url = main._get_series_player_info("1", 0)
-    assert info == PlayerInfo(url="http://x/series/u/p/1.mkv")
-    assert next_url is None
+def test_series_player_info_of_a_removed_source_plays_nothing(web: FakeWeb):
+    # Another source never stands in: its episode numbers name other episodes.
+    _use_sources(_source("s0", "xtream", url="http://x"))
+    assert main._get_series_player_info("1", "gone:7") == (PlayerInfo(), None)
     assert web.fetches == []
 
 
@@ -1869,16 +1994,16 @@ def test_series_player_info_episodes(
     desc: str,
     next_id: str | None,
 ):
-    next_url = None if next_id is None else main._play_path("series", next_id, series_id=1)
+    next_url = None if next_id is None else main._play_path("series", next_id, series_id="s1:1")
     imdb.init()
-    cache_module.get_cache()["series"] = [{"series_id": 1, "source_id": "s1"}]
+    cache_module.get_cache()["series"] = [{"series_id": "s1:1", "source_id": "s1"}]
     _use_sources(
         _source("s0", "xtream", url="http://zero"),
         _source("s1", "xtream", url="http://x"),
     )
     url = _api("http://x", "get_series_info", series_id=1)
     web.routes[url] = _json(_SERIES)
-    info, found_next = main._get_series_player_info(stream_id, 1)
+    info, found_next = main._get_series_player_info(stream_id, "s1:1")
     assert info.url == f"http://x/series/u/p/{stream_id}.{ext}"
     assert info.source_id == "s1"
     assert info.channel_name == "Show (2020)"
@@ -1972,23 +2097,22 @@ def test_series_player_info_partial_data(
     # A fresh response each run: a body is read once, and a test may run twice.
     web.routes[url] = route if isinstance(route, Exception) else _json(route)
     with caplog.at_level(logging.WARNING, logger="netv.main"):
-        info, next_url = main._get_series_player_info("1", 9)
-    assert info == PlayerInfo(url="http://x/series/u/p/1.mkv", channel_name=name)
+        info, next_url = main._get_series_player_info("1", "s0:9")
+    assert info == PlayerInfo(url="http://x/series/u/p/1.mkv", channel_name=name, source_id="s0")
     assert next_url is None
     assert web.urls == [url]
-    assert (cache_module.CACHE_DIR / "series_info__9.json").exists() is cached
+    # Keyed by the source serving it, as its detail page keys it.
+    assert (cache_module.CACHE_DIR / "series_info_s0_9.json").exists() is cached
     failed = isinstance(route, Exception)
     warnings = [r.getMessage() for r in caplog.records if r.name == "netv.main"]
-    assert warnings == ([f"Failed to fetch series info 9: {route}"] if failed else [])
+    assert warnings == ([f"Failed to fetch series info s0:9: {route}"] if failed else [])
 
 
 def test_ensure_live_cache_loads_streams_and_epg(guide_db: None, web: FakeWeb):
     del guide_db
     cache_module.get_cache().pop("live_streams", None)
-    cache_module.save_file_cache(
-        "live_data",
-        {"cats": [{"c": 1}], "streams": [{"s": 1}], "epg_urls": [["http://u", 1, "s"]]},
-    )
+    cache_module.save_file_cache("live_data", {"cats": [{"c": 1}], "streams": [{"s": 1}]})
+    _use_sources({"id": "s", "name": "S", "type": "epg", "url": "http://u"})
     web.routes["http://u"] = RuntimeError("offline")
     assert main._ensure_live_cache() == [{"s": 1}]
     store = cache_module.get_cache()
@@ -2002,9 +2126,8 @@ def test_ensure_live_cache_survives_a_failed_guide_load(
     monkeypatch: pytest.MonkeyPatch,
 ):
     del guide_db
-    # Channels cached without guide URLs; the guide loader then fails outright.
+    # No source names a guide; the guide loader then fails outright.
     cache_module.get_cache()["live_streams"] = [{"s": 1}]
-    cache_module.get_cache().pop("epg_urls", None)
     asked: list[list[tuple[str, int, str]]] = []
 
     def failing_load(urls: list[tuple[str, int, str]]) -> None:
@@ -2022,11 +2145,11 @@ def test_ensure_live_cache_survives_a_failed_guide_load(
 
 
 def _handoff_guide(now: float) -> None:
-    """Current program from another source; archived neighbors from the stream's own."""
-    cache_module.get_cache()["live_streams"] = [main_test._archive_stream()]
-    _add_program("Now", now - 600, now + 600, "other")
-    _add_program("Earlier", now - 900, now - 300)
-    _add_program("Later", now - 300, now + 900)
+    """Current program from the stream's own source, overlapping neighbors from another."""
+    main_test._set_live(main_test._archive_stream())
+    _add_program("Now", now - 600, now + 600)
+    _add_program("Earlier", now - 900, now - 300, "other")
+    _add_program("Later", now - 300, now + 900, "other")
 
 
 def test_handoff_channel_unknown_stream(guide_db: None):
@@ -2040,9 +2163,9 @@ def test_handoff_channel_within_current_program(guide_db: None, offset: int):
     del guide_db
     now = _now()
     _handoff_guide(now)
-    channel = main._handoff_channel("src1_42", now + offset)
+    channel = main._handoff_channel("src1:42", now + offset)
     assert channel == handoff.Channel(
-        stream_id="src1_42",
+        stream_id="src1:42",
         name="Channel",
         url="http://upstream.test/live/user/pass/42.m3u8",
         source_id="src1",
@@ -2068,7 +2191,7 @@ def test_handoff_channel_looks_up_earlier_program(
     del guide_db
     now = _now()
     _handoff_guide(now)
-    channel = main._handoff_channel("src1_42", now + offset)
+    channel = main._handoff_channel("src1:42", now + offset)
     assert channel is not None
     assert channel.program_title == title
     assert (channel.program_start, channel.program_end) == (now + start, now + stop)
@@ -2077,8 +2200,8 @@ def test_handoff_channel_looks_up_earlier_program(
 
 def test_handoff_channel_outside_archive(guide_db: None):
     del guide_db
-    cache_module.get_cache()["live_streams"] = [main_test._archive_stream()]
-    channel = main._handoff_channel("src1_42", time.time() - 30 * 86_400)
+    main_test._set_live(main_test._archive_stream())
+    channel = main._handoff_channel("src1:42", time.time() - 30 * 86_400)
     assert channel is not None
     assert (channel.program_title, channel.program_start, channel.program_end) == ("", 0.0, 0.0)
     assert channel.catchup_days == 0
@@ -2088,7 +2211,7 @@ def test_handoff_player_info_without_live_url(guide_db: None, clean_handoff: Non
     del guide_db, clean_handoff
     cache_module.get_cache()["live_streams"] = []
     handoff._records["testuser"] = main_test._handoff_record()
-    info = main._get_handoff_player_info("testuser", "src1_42", "h1", None)
+    info = main._get_handoff_player_info("testuser", "src1:42", "h1", None)
     assert info == PlayerInfo()
     assert handoff._records["testuser"]["resumed"] is True
 
@@ -2104,7 +2227,7 @@ def test_handoff_recording_publishes_a_replacement(
 ):
     del guide_db, clean_handoff
     now = _now()
-    cache_module.get_cache()["live_streams"] = [main_test._archive_stream()]
+    main_test._set_live(main_test._archive_stream())
     _add_program("Live", now - 60, now + 60)
     handoff._records["viewer"] = main_test._handoff_record(
         position=150,
@@ -2113,7 +2236,7 @@ def test_handoff_recording_publishes_a_replacement(
         program_start=90,
         program_end=300,
     )
-    result = main._get_handoff_player_info("viewer", "src1_42", "h1", start)
+    result = main._get_handoff_player_info("viewer", "src1:42", "h1", start)
     assert result == PlayerInfo(
         url="/handoff/rec1/stream.m3u8",
         channel_name="Channel",
@@ -2140,11 +2263,11 @@ def test_handoff_catchup_respects_explicit_start_and_default_archive_lag(
     del guide_db, clean_handoff
     now = _now()
     install_clock(monkeypatch, FakeClock(now), main)
-    cache_module.get_cache()["live_streams"] = [main_test._archive_stream()]
+    main_test._set_live(main_test._archive_stream())
     handoff._records["viewer"] = main_test._handoff_record(mode="catchup", position=now - 20)
     info = main._get_handoff_player_info(
         "viewer",
-        "src1_42",
+        "src1:42",
         "h1",
         None if start is None else now + start,
     )
@@ -2158,7 +2281,7 @@ def test_handoff_rejects_missing_or_wrong_stream(clean_handoff: None, missing: b
     if not missing:
         handoff._records["viewer"] = main_test._handoff_record(stream_id="other")
     with pytest.raises(HTTPException) as error_info:
-        main._get_handoff_player_info("viewer", "src1_42", "h1", None)
+        main._get_handoff_player_info("viewer", "src1:42", "h1", None)
     assert error_info.value.status_code == 404
     assert error_info.value.detail == "This program is no longer available to resume"
 
@@ -2217,7 +2340,6 @@ def test_live_streams_loaded_from_file_cache():
     streams, names = asyncio.run(main._live_streams_and_category_names())
     assert streams == [{"stream_id": 1}]
     assert names == {"1": "News"}
-    assert cache_module.get_cache().get("epg_urls") == []
 
 
 def test_live_streams_without_file_cache():
@@ -2420,12 +2542,12 @@ def test_created_app_serves_static_files_that_browsers_revalidate() -> None:
     assert application.url_path_for("static", path="/js/app.js") == "/static/js/app.js"
 
 
-_PLAY_TARGETS: list[tuple[transcode.ContentType, str, int]] = [
-    ("live", "ota:v2.1", 0),
-    ("live", "20080", 0),
-    ("movie", "486947", 0),
-    ("series", "12", 15_137),
-    ("series", "12", 0),
+_PLAY_TARGETS: list[tuple[transcode.ContentType, str, str]] = [
+    ("live", "ota:v2.1", ""),
+    ("live", "x:20080", ""),
+    ("movie", "x:486947", ""),
+    ("series", "12", "x:15137"),
+    ("series", "12", ""),
 ]
 
 
@@ -2450,7 +2572,7 @@ def test_a_play_link_is_short_opaque_and_survives_a_restart(tmp_path: pathlib.Pa
 def test_an_unissued_play_link_names_nothing(link: str):
     # A channel's link, built without a series, names none.
     channel = main._play_target(main._play_path("live", "1").removeprefix("/play/"))
-    assert (channel.kind, channel.stream_id, channel.series_id) == ("live", "1", 0)
+    assert (channel.kind, channel.stream_id, channel.series_id) == ("live", "1", "")
     with pytest.raises(ValueError, match="Unknown play path"):
         main._play_target(link)
 

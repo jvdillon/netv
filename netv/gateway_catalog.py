@@ -13,10 +13,10 @@ import pathlib
 import threading
 import time
 
-from netv import cache
+from netv import cache, playlists
 from netv.m3u import fetch_source_live_data
 from netv.util import atomic_write_json
-from netv.xtream import list_field
+from netv.xtream import ProviderRecord, list_field, split_id
 
 
 log = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ class GatewayStream:
     local_id: int
     source_id: str
     source_type: str
-    upstream_id: str
+    stream_id: str  # The web app's id of the stream, as ``xtream.tagged_id`` makes it.
     direct_url: str
     access_group_ids: tuple[str, ...]
     public: dict[str, Any]
@@ -114,23 +114,24 @@ class GatewayCatalog:
         self._lock = threading.Lock()
         self._snapshot: CatalogSnapshot | None = None
         self._loaded_at = 0.0
+        self._fetched_with: list[tuple[str, str, str, str, str]] = []
+
+    @classmethod
+    def fetched_with(cls, sources: list[cache.Source]) -> list[tuple[str, str, str, str, str]]:
+        """What the listings are fetched with; who may see a source is checked per request."""
+        return [(s.id, s.type, s.url, s.username, s.password) for s in sources]
 
     def get(self, force: bool = False) -> CatalogSnapshot:
-        if (
-            not force
-            and self._snapshot is not None
-            and time.monotonic() - self._loaded_at < self._ttl_seconds
-        ):
-            return self._snapshot
+        sources = [s for s in cache.get_sources() if s.type in ("xtream", "m3u")]
+        # Editing a source lists anew at once; a deleted one is no longer listed or relayed.
+        fetched_with = self.fetched_with(sources)
+        if not force and (snapshot := self._current(fetched_with)) is not None:
+            return snapshot
         with self._lock:
-            if (
-                not force
-                and self._snapshot is not None
-                and time.monotonic() - self._loaded_at < self._ttl_seconds
-            ):
-                return self._snapshot
-            candidate, had_errors = self._load()
-            if had_errors and self._snapshot is not None:
+            if not force and (snapshot := self._current(fetched_with)) is not None:
+                return snapshot
+            candidate, had_errors = self._load(sources)
+            if had_errors and self._snapshot is not None and self._fetched_with == fetched_with:
                 log.warning("Gateway catalog refresh failed; retaining the previous snapshot")
                 self._loaded_at = (
                     time.monotonic()
@@ -139,6 +140,7 @@ class GatewayCatalog:
                 )
                 return self._snapshot
             self._snapshot = candidate
+            self._fetched_with = fetched_with
             self._loaded_at = (
                 time.monotonic()
                 - self._ttl_seconds
@@ -148,15 +150,23 @@ class GatewayCatalog:
             )
             return self._snapshot
 
-    def _load(self) -> tuple[CatalogSnapshot, bool]:
+    def _current(
+        self,
+        fetched_with: list[tuple[str, str, str, str, str]],
+    ) -> CatalogSnapshot | None:
+        """The snapshot, while it is fresh and was fetched as the sources are now."""
+        fresh = time.monotonic() - self._loaded_at < self._ttl_seconds
+        return self._snapshot if fresh and self._fetched_with == fetched_with else None
+
+    def _load(self, sources: list[cache.Source]) -> tuple[CatalogSnapshot, bool]:
         categories: list[dict[str, Any]] = []
         category_access_ids: dict[str, str] = {}
         streams: list[GatewayStream] = []
+        mapped_from: list[dict[str, Any]] = []
+        fetched: list[ProviderRecord] = []
         had_errors = False
 
-        for source in cache.get_sources():
-            if source.type not in ("xtream", "m3u"):
-                continue
+        for source in sources:
             try:
                 source_categories, source_streams, _, _ = fetch_source_live_data(
                     source,
@@ -226,19 +236,24 @@ class GatewayCatalog:
             registry_keys = [key for _, key in registry_entries]
             local_ids = self._registry.get_or_create_many(registry_keys)
             for stream, key in registry_entries:
-                local_id = local_ids[key]
-                mapped = self._map_stream(
-                    source.id,
-                    source.type,
-                    stream,
-                    local_id,
-                    category_id_map,
-                    uncategorized_id,
-                    category_id_map.get(uncategorized_id, ""),
+                streams.append(
+                    self._map_stream(
+                        source.id,
+                        source.type,
+                        stream,
+                        local_ids[key],
+                        category_id_map,
+                        uncategorized_id,
+                        category_id_map.get(uncategorized_id, ""),
+                    ),
                 )
-                if mapped is not None:
-                    streams.append(mapped)
+                mapped_from.append(stream)
+            fetched.extend(source_streams)
 
+        # Name each channel as the web app does: a playlist may assign a guide id.
+        assigned = playlists.assigned_guide_ids(fetched)
+        for mapped, stream in zip(streams, mapped_from, strict=True):
+            mapped.public["epg_channel_id"] = playlists.guide_id(stream, assigned)
         return (
             CatalogSnapshot(
                 categories=categories,
@@ -256,9 +271,9 @@ class GatewayCatalog:
         source_type: str,
         stream: dict[str, Any],
     ) -> str:
-        upstream_id = str(stream.get("stream_id", ""))
+        stream_id = str(stream.get("stream_id", ""))
         if source_type != "m3u":
-            return f"{source_id}:live:{upstream_id}"
+            return f"{source_id}:live:{split_id(stream_id)[1]}"
         direct_url = str(stream.get("direct_url") or "")
         epg_channel_id = str(stream.get("epg_channel_id") or "")
         name = str(stream.get("name") or "")
@@ -268,7 +283,7 @@ class GatewayCatalog:
         )
         identity = f"{epg_channel_id}\0{name}\0{stable_url}"
         if not epg_channel_id and not name and not stable_url:
-            identity = upstream_id
+            identity = stream_id
         digest = hashlib.sha256(identity.encode()).hexdigest()
         return f"{source_id}:live-url:{digest}"
 
@@ -297,10 +312,7 @@ class GatewayCatalog:
         category_id_map: dict[str, str],
         uncategorized_source_id: str,
         uncategorized_public_id: str,
-    ) -> GatewayStream | None:
-        upstream_id = str(stream.get("stream_id", ""))
-        if not upstream_id:
-            return None
+    ) -> GatewayStream:
         source_category_ids = [str(value) for value in list_field(stream, "category_ids")]
         category_ids = [
             category_id_map[value] for value in source_category_ids if value in category_id_map
@@ -339,7 +351,7 @@ class GatewayCatalog:
             local_id=local_id,
             source_id=source_id,
             source_type=source_type,
-            upstream_id=upstream_id,
+            stream_id=str(stream.get("stream_id", "")),
             direct_url=str(stream.get("direct_url") or ""),
             access_group_ids=access_group_ids,
             public=public,

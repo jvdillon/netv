@@ -37,10 +37,9 @@ def isolated_state(
     """
     state = tmp_path_factory.mktemp("state")
     (state / "users").mkdir()
-    for module in (cache, auth):
-        monkeypatch.setattr(module, "CACHE_DIR", state)
-        monkeypatch.setattr(module, "SERVER_SETTINGS_FILE", state / "server_settings.json")
-        monkeypatch.setattr(module, "USERS_DIR", state / "users")
+    monkeypatch.setattr(cache, "CACHE_DIR", state)
+    monkeypatch.setattr(cache, "SERVER_SETTINGS_FILE", state / "server_settings.json")
+    monkeypatch.setattr(cache, "USERS_DIR", state / "users")
     monkeypatch.setattr(cache, "LOGOS_DIR", state / "logos")
     testing.install_cheap_kdf(monkeypatch, auth)
     cache.clear_all_caches()

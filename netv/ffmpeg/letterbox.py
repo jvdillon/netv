@@ -8,8 +8,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TypedDict
 
-import math
-
 
 class CachedCrop(TypedDict):
     left: float
@@ -40,45 +38,11 @@ class CropBox:
         Returns:
             union: The box spanning both.
         """
-        return _box(
+        return box(
             min(self.left, other.left),
             min(self.top, other.top),
             max(self.left + self.width, other.left + other.width),
             max(self.top + self.height, other.top + other.height),
-        )
-
-    def within(self, outer: CropBox) -> CropBox:
-        """This box as fractions of ``outer``, clamped to it and with slivers removed.
-
-        Args:
-            outer: The part of the frame this box is reframed against, such as a
-                crop the encoder already applied.
-
-        Returns:
-            box: The picture area of ``outer``'s frame.
-        """
-        return _snapped(
-            (self.left - outer.left) / outer.width,
-            (self.top - outer.top) / outer.height,
-            (self.left + self.width - outer.left) / outer.width,
-            (self.top + self.height - outer.top) / outer.height,
-        )
-
-    def inside(self, outer: CropBox) -> CropBox:
-        """This box, given as fractions of ``outer``, as fractions of the whole frame.
-
-        Args:
-            outer: The part of the frame this box was found in, such as a crop the
-                encoder applied.
-
-        Returns:
-            box: The same picture area of the uncropped frame; ``within`` undoes it.
-        """
-        return _box(
-            outer.left + self.left * outer.width,
-            outer.top + self.top * outer.height,
-            outer.left + (self.left + self.width) * outer.width,
-            outer.top + (self.top + self.height) * outer.height,
         )
 
     def pixels(
@@ -88,7 +52,7 @@ class CropBox:
         *,
         interlaced: bool = False,
     ) -> tuple[int, int, int, int]:
-        """The box in a ``width`` x ``height`` frame, rounded outward.
+        """The box in a ``width`` x ``height`` frame, rounded inward.
 
         Args:
             width: Frame width in pixels.
@@ -118,8 +82,27 @@ class CropBox:
         )
 
 
-def _box(left: float, top: float, right: float, bottom: float) -> CropBox:
-    # Rounded so boxes compare and serialize without float noise.
+# cropdetect's edges move by pixels with the picture beside them, more on a frame of more
+# lines: a 2.39:1 film on 1080 lines read 138, 140, 142 and 148 rows of bar.
+def jitter_pixels(width: int, height: int) -> int:
+    """How many pixels two detections of one bar may differ by, in a frame this size."""
+    return max(2, round(min(width, height) / 100))
+
+
+def box(left: float, top: float, right: float, bottom: float) -> CropBox:
+    """The box between edges given as fractions of the frame.
+
+    Every box is built here: rounded alike, boxes compare equal without float noise.
+
+    Args:
+        left: Left edge.
+        top: Top edge.
+        right: Right edge.
+        bottom: Bottom edge.
+
+    Returns:
+        box: The picture area between them.
+    """
     return CropBox(
         left=round(left, 4),
         top=round(top, 4),
@@ -128,27 +111,11 @@ def _box(left: float, top: float, right: float, bottom: float) -> CropBox:
     )
 
 
-def _snapped(
-    left: float,
-    top: float,
-    right: float,
-    bottom: float,
-    *,
-    min_bar: float = 0.01,
-) -> CropBox:
-    """A box clamped to the frame, ignoring bars too thin to be letterboxing."""
-    left, top = max(left, 0.0), max(top, 0.0)
-    right, bottom = min(right, 1.0), min(bottom, 1.0)
-    return _box(
-        0.0 if left < min_bar else left,
-        0.0 if top < min_bar else top,
-        1.0 if right > 1 - min_bar else right,
-        1.0 if bottom > 1 - min_bar else bottom,
-    )
-
-
+# Inward: a line of bar left in the picture shows; under ``step`` lines of picture lost
+# do not.
 def _span(start: float, length: float, size: int, *, step: int) -> tuple[int, int]:
-    """Pixel edges of a fractional span, widened to multiples of ``step``."""
-    first = math.floor(start * size / step) * step
-    last = min(size, math.ceil((start + length) * size / step) * step)
+    """Pixel edges of a fractional span, narrowed to multiples of ``step``."""
+    # Edges are whole pixels; a fraction's rounding noise must not move a whole step.
+    first = -(-round(start * size) // step) * step
+    last = round((start + length) * size) // step * step
     return first, last

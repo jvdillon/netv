@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Final, NotRequired, TypedDict
+from urllib import parse
 from urllib.parse import urljoin
 
 import functools
@@ -19,7 +21,7 @@ from treekle import json_loads
 
 from netv import cache, proxy
 from netv.cache import get_user_agent
-from netv.ffmpeg.letterbox import CachedCrop, CropBox
+from netv.ffmpeg.letterbox import CachedCrop, CropBox, jitter_pixels
 from netv.util import atomic_write_json, safe_urlopen
 
 
@@ -30,7 +32,7 @@ _probe_lock = threading.Lock()
 
 _probe_cache: dict[str, _ProbeEntry] = {}
 
-_series_probe_cache: dict[int, _SeriesProbe] = {}
+_series_probe_cache: dict[str, _SeriesProbe] = {}
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -70,7 +72,24 @@ class MediaInfo:
     is_hdr: bool = False  # True if color transfer indicates HDR.
     is_hls: bool = False  # True if format is HLS (for input options)
     width: int = 0
-    crop: CropBox | None = None  # The picture's area, as transcodes of it detected.
+    # Width over height as the frame is shown; 0 when unknown. SD pixels are not square.
+    display_aspect: float = 0.0
+    # Picture shapes sessions of it detected, as fractions of the frame, oldest first.
+    shapes: tuple[CropBox, ...] = ()
+
+    @property
+    def aspect(self) -> float:
+        """Width over height as the frame is shown: square pixels unless probed; 0 unknown."""
+        if self.display_aspect:
+            return self.display_aspect
+        return self.width / self.height if self.height else 0.0
+
+    @property
+    def crop(self) -> CropBox | None:
+        """The picture's area: every shape detected, which a transcode cuts to."""
+        if not self.shapes:
+            return None
+        return functools.reduce(CropBox.union, self.shapes)
 
 
 _ProbeEntry = tuple[float, MediaInfo | None, list[SubtitleStream]]
@@ -92,13 +111,14 @@ class _CachedSubtitle(TypedDict):
     name: NotRequired[str]
 
 
-class _CachedEpisode(TypedDict, total=False):
+class CachedProbe(TypedDict, total=False):
     time: float
     video_codec: str
     audio_codec: str
     pix_fmt: str
     audio_channels: int
     audio_sample_rate: int
+    audio_profile: str
     audio_index: int | None
     audio_tracks: list[CachedAudioTrack]
     subtitle_codecs: list[str] | None
@@ -110,7 +130,8 @@ class _CachedEpisode(TypedDict, total=False):
     is_hdr: bool
     is_hls: bool
     width: int
-    crop: CachedCrop
+    display_aspect: float
+    shapes: list[CachedCrop]
     subtitles: list[_CachedSubtitle]
 
 
@@ -135,6 +156,7 @@ class _ProbeStream(TypedDict, total=False):
     pix_fmt: str
     width: int | None
     height: int | None
+    display_aspect_ratio: str
     field_order: str
     color_transfer: str
     bit_rate: _ProbeNumber
@@ -169,7 +191,7 @@ class UrlProbeStats(TypedDict):
 
 
 class SeriesProbeStats(TypedDict):
-    series_id: int
+    series_id: str
     name: str
     mru: int | None
     episode_count: int
@@ -263,7 +285,7 @@ def get_series_probe_cache_stats() -> list[SeriesProbeStats]:
                     "episodes": sorted(episode_list, key=lambda x: x["episode_id"]),
                 },
             )
-        return sorted(result, key=lambda x: x["name"] or str(x["series_id"]))
+        return sorted(result, key=lambda x: x["name"] or x["series_id"])
 
 
 def clear_all_probe_cache() -> int:
@@ -283,7 +305,7 @@ def clear_all_probe_cache() -> int:
     return url_count + series_count
 
 
-def invalidate_series_probe_cache(series_id: int, episode_id: int | None = None) -> None:
+def invalidate_series_probe_cache(series_id: str, episode_id: int | None = None) -> None:
     """Invalidate cached probe for series/episode.
 
     Args:
@@ -295,21 +317,21 @@ def invalidate_series_probe_cache(series_id: int, episode_id: int | None = None)
             return
         if episode_id is None:
             del _series_probe_cache[series_id]
-            log.info("Cleared probe cache for series=%d", series_id)
+            log.info("Cleared probe cache for series=%s", series_id)
         else:
             series_data = _series_probe_cache[series_id]
             episodes = series_data.get("episodes", {})
             if episode_id in episodes:
                 del episodes[episode_id]
                 log.info(
-                    "Cleared probe cache for series=%d episode=%d",
+                    "Cleared probe cache for series=%s episode=%d",
                     series_id,
                     episode_id,
                 )
     _save_series_probe_cache()
 
 
-def clear_series_mru(series_id: int) -> None:
+def clear_series_mru(series_id: str) -> None:
     """Clear only the MRU for a series, keeping episode cache intact.
 
     Args:
@@ -320,11 +342,11 @@ def clear_series_mru(series_id: int) -> None:
             return
         if "mru" in _series_probe_cache[series_id]:
             del _series_probe_cache[series_id]["mru"]
-            log.info("Cleared MRU for series=%d", series_id)
+            log.info("Cleared MRU for series=%s", series_id)
     _save_series_probe_cache()
 
 
-def has_cached_probe(url: str, series_id: int | None = None) -> bool:
+def has_cached_probe(url: str, series_id: str | None = None) -> bool:
     """Whether ``probe_media`` would answer from cache rather than open ``url``.
 
     Args:
@@ -350,34 +372,79 @@ def remember_probe(url: str, media_info: MediaInfo | None) -> None:
     if media_info is None:
         return
     with _probe_lock:
+        # A new probe of the same frame keeps the shapes sessions learned.
+        media_info = _with_learned_shapes(media_info, _probe_cache.get(url))
         _probe_cache[url] = (time.time(), media_info, [])
     _save_url_probe_cache()
 
 
-def remember_crop(
+def learned_shapes(
     url: str,
-    crop: CropBox,
-    *,
-    series_id: int | None = None,
+    series_id: str | None = None,
     episode_id: int | None = None,
-) -> None:
-    """Widen the picture area of the probe ``url`` plays from, so later transcodes cut its bars.
-
-    An episode playing from its series' shared probe gets its own entry: its bars are
-    its own. Without a cached probe nothing is recorded: a crop needs the frame size.
+) -> tuple[CropBox, ...]:
+    """The picture shapes sessions of ``url`` detected; none before its first probe.
 
     Args:
         url: Probed media URL.
-        crop: Picture area a transcode of it detected.
         series_id: Series cache key, when the media is an episode.
         episode_id: Episode cache key.
+
+    Returns:
+        shapes: Each shape, as fractions of the probed frame, oldest first.
+    """
+    with _probe_lock:
+        found = _cached_entry(url, series_id, episode_id)
+    if found is None or (media_info := found[0][1]) is None:
+        return ()
+    return media_info.shapes
+
+
+# Trackers always know the standard shapes; a channel airs few others. Each kept shape
+# is one more a dark scene may be taken for.
+def remember_shapes(
+    url: str,
+    shapes: Sequence[CropBox],
+    *,
+    series_id: str | None = None,
+    episode_id: int | None = None,
+    kept: int = 4,
+) -> None:
+    """Add ``shapes`` to the probe ``url`` plays from, for its later sessions.
+
+    An episode playing from its series' shared probe gets its own entry: its bars are
+    its own. Without a cached probe nothing is recorded: a shape needs the frame size.
+
+    Args:
+        url: Probed media URL.
+        shapes: Picture shapes a session of it detected, as fractions of the frame.
+        series_id: Series cache key, when the media is an episode.
+        episode_id: Episode cache key.
+        kept: How many shapes are kept, the newest.
     """
     with _probe_lock:
         found = _cached_entry(url, series_id, episode_id)
         if found is None or (media_info := found[0][1]) is None:
             return
-        seen = crop if media_info.crop is None else media_info.crop.union(crop)
-        entry = (found[0][0], replace(media_info, crop=seen), found[0][2])
+        # A shape replaces one whose every edge is within detection jitter of its own.
+        width, height = media_info.width, media_info.height
+        jitter = jitter_pixels(width, height)
+        learned = [
+            old
+            for old in media_info.shapes
+            if not any(
+                max(
+                    abs(old.left - new.left) * width,
+                    abs(old.top - new.top) * height,
+                    abs(old.left + old.width - new.left - new.width) * width,
+                    abs(old.top + old.height - new.top - new.height) * height,
+                )
+                <= jitter
+                for new in shapes
+            )
+        ]
+        merged = tuple([*learned, *dict.fromkeys(shapes)][-kept:])
+        entry = (found[0][0], replace(media_info, shapes=merged), found[0][2])
         url_changed = _probe_cache.get(url) != entry
         _probe_cache[url] = entry
         series_changed = False  # pragma: no mutate[truthiness]
@@ -402,7 +469,7 @@ def restore_probe_cache_entry(
     url: str,
     media_info: MediaInfo,
     subs: list[SubtitleStream],
-    series_id: int | None = None,
+    series_id: str | None = None,
     episode_id: int | None = None,
 ) -> None:
     """Restore a probe cache entry during session recovery.
@@ -427,6 +494,11 @@ def restore_probe_cache_entry(
                 _series_probe_cache[series_id]["episodes"][eid] = (now, media_info, subs)
 
 
+def is_hls_url(url: str) -> bool:
+    """Whether ``url`` names an HLS playlist, by its path's extension."""
+    return parse.urlsplit(url).path.lower().endswith((".m3u8", ".m3u"))
+
+
 def resolve_hls_master_playlist(url: str, source_id: str) -> str:
     """Resolve HLS master playlist to highest bandwidth variant URL.
 
@@ -439,8 +511,8 @@ def resolve_hls_master_playlist(url: str, source_id: str) -> str:
             or url when none is resolvable.
     """
 
-    if not url.endswith(".m3u8") and ".m3u8?" not in url:
-        return url  # Not an m3u8, return as-is.
+    if not is_hls_url(url):
+        return url
 
     lan = proxy.home_stream(url, source_id)
     try:
@@ -502,7 +574,7 @@ def resolve_hls_master_playlist(url: str, source_id: str) -> str:
 
 def probe_media(
     url: str,
-    series_id: int | None = None,
+    series_id: str | None = None,
     episode_id: int | None = None,
     series_name: str = "",
     *,
@@ -556,7 +628,10 @@ def probe_media(
     user_agent = get_user_agent()
     if user_agent is not None:
         base_cmd.extend(["-user_agent", user_agent])
-    base_cmd.extend(proxy.ffmpeg_input_args(url, source_id))
+    # The best variant is what ffmpeg plays; ``url`` stays the cache key, since a
+    # variant's URL may carry a token that changes.
+    source = resolve_hls_master_playlist(url, source_id)
+    base_cmd.extend(proxy.ffmpeg_input_args(source, source_id))
 
     # Try probe without forcing HLS first, retry with HLS options if it fails.
     is_hls = False
@@ -566,7 +641,7 @@ def probe_media(
             cmd = base_cmd.copy()
             if force_hls:
                 cmd.extend(["-f", "hls", "-extension_picky", "0"])
-            cmd.append(url)
+            cmd.append(source)
             log.info("Probing%s: %s", " (HLS mode)" if force_hls else "", " ".join(cmd))
             result = subprocess.run(
                 cmd,
@@ -601,7 +676,7 @@ def probe_media(
         return media_info, subtitles
     with _probe_lock:
         # A re-probe of the same frame keeps the bars transcodes learned.
-        media_info = _with_learned_crop(media_info, _probe_cache.get(url))
+        media_info = _with_learned_shapes(media_info, _probe_cache.get(url))
         _probe_cache[url] = (time.time(), media_info, subtitles)
         # Cache by series_id/episode_id if provided.
         if series_id is not None:
@@ -857,19 +932,29 @@ def audio_tracks_from_cache(tracks: list[CachedAudioTrack]) -> tuple[AudioTrack,
     )
 
 
-def _probe_to_cache(
+def probe_to_cache(
     cache_time: float,
     media_info: MediaInfo,
     subs: list[SubtitleStream],
-) -> _CachedEpisode:
-    """One probe as stored on disk."""
-    entry: _CachedEpisode = {
+) -> CachedProbe:
+    """One probe as stored on disk: in the probe caches and in a session's session.json.
+
+    Args:
+        cache_time: When it was probed.
+        media_info: Probed facts.
+        subs: Text subtitle streams found.
+
+    Returns:
+        entry: The stored form, which ``probe_from_cache`` reads back whole.
+    """
+    return {
         "time": cache_time,
         "video_codec": media_info.video_codec,
         "audio_codec": media_info.audio_codec,
         "pix_fmt": media_info.pix_fmt,
         "audio_channels": media_info.audio_channels,
         "audio_sample_rate": media_info.audio_sample_rate,
+        "audio_profile": media_info.audio_profile,
         "audio_index": media_info.audio_index,
         "audio_tracks": audio_tracks_to_cache(media_info.audio_tracks),
         "subtitle_codecs": media_info.subtitle_codecs,
@@ -881,15 +966,24 @@ def _probe_to_cache(
         "is_hdr": media_info.is_hdr,
         "is_hls": media_info.is_hls,
         "width": media_info.width,
+        "display_aspect": media_info.display_aspect,
+        "shapes": [shape.to_cache() for shape in media_info.shapes],
         "subtitles": [{"index": s.index, "lang": s.lang, "name": s.name} for s in subs],
     }
-    if media_info.crop is not None:
-        entry["crop"] = media_info.crop.to_cache()
-    return entry
 
 
-def _probe_from_cache(entry: _CachedEpisode) -> _ProbeEntry | None:
-    """One probe read back from disk; None for an entry to probe again."""
+def probe_from_cache(
+    entry: CachedProbe,
+) -> tuple[float, MediaInfo, list[SubtitleStream]] | None:
+    """One probe read back from disk.
+
+    Args:
+        entry: A stored probe (``probe_to_cache``), possibly from an older release.
+
+    Returns:
+        probe: When it was probed, its facts, and its subtitles; None for an entry
+            to probe again.
+    """
     # Use .get() for all fields to handle corrupt/incomplete cache.
     video_codec = entry.get("video_codec", "")
     # Probes cached before crops stored no frame width, without which no crop is cut;
@@ -902,6 +996,7 @@ def _probe_from_cache(entry: _CachedEpisode) -> _ProbeEntry | None:
         pix_fmt=entry.get("pix_fmt", ""),
         audio_channels=entry.get("audio_channels", 0),
         audio_sample_rate=entry.get("audio_sample_rate", 0),
+        audio_profile=entry.get("audio_profile", ""),
         audio_index=entry.get("audio_index"),
         audio_tracks=audio_tracks_from_cache(entry.get("audio_tracks", [])),
         subtitle_codecs=entry.get("subtitle_codecs"),
@@ -913,7 +1008,8 @@ def _probe_from_cache(entry: _CachedEpisode) -> _ProbeEntry | None:
         is_hdr=entry.get("is_hdr", False),
         is_hls=entry.get("is_hls", False),
         width=entry.get("width", 0),
-        crop=CropBox.from_cache(entry["crop"]) if "crop" in entry else None,
+        display_aspect=entry.get("display_aspect", 0.0),
+        shapes=tuple(map(CropBox.from_cache, entry.get("shapes", []))),
     )
     subs = [
         SubtitleStream(
@@ -932,13 +1028,13 @@ def _load_url_probe_cache() -> None:
     if not path.exists():
         return
     try:
-        data = json_loads(path.read_text(), dict[str, _CachedEpisode])
+        data = json_loads(path.read_text(), dict[str, CachedProbe])
     except Exception as e:
         log.warning("Failed to load probe cache: %s", e)
         return
     with _probe_lock:
         for url, entry in data.items():
-            if url not in _probe_cache and (probe := _probe_from_cache(entry)) is not None:
+            if url not in _probe_cache and (probe := probe_from_cache(entry)) is not None:
                 _probe_cache[url] = probe
     log.info("Loaded %d URL probe cache entries", len(data))
 
@@ -947,7 +1043,7 @@ def _save_url_probe_cache() -> None:
     """Save probes cached by URL; the file holds provider credentials like the settings."""
     with _probe_lock:
         data = {
-            url: _probe_to_cache(cache_time, media_info, subs)
+            url: probe_to_cache(cache_time, media_info, subs)
             for url, (cache_time, media_info, subs) in _probe_cache.items()
             if media_info is not None
         }
@@ -966,8 +1062,7 @@ def _load_series_probe_cache() -> None:
         data = json_loads(path.read_text(), dict[str, _CachedSeries])
         count = 0
         with _probe_lock:
-            for sid_str, series_data in data.items():
-                sid = int(sid_str)
+            for sid, series_data in data.items():
                 if sid not in _series_probe_cache:
                     _series_probe_cache[sid] = {
                         "name": series_data.get("name", ""),
@@ -981,7 +1076,7 @@ def _load_series_probe_cache() -> None:
                     eid = int(eid_str)
                     if eid in _series_probe_cache[sid]["episodes"]:
                         continue
-                    if (probe := _probe_from_cache(entry)) is not None:
+                    if (probe := probe_from_cache(entry)) is not None:
                         _series_probe_cache[sid]["episodes"][eid] = probe
                         count += 1
         log.info("Loaded %d series probe cache entries", count)
@@ -994,15 +1089,15 @@ def _save_series_probe_cache() -> None:
     with _probe_lock:
         data: dict[str, _CachedSeries] = {}
         for sid, series_data in _series_probe_cache.items():
-            cached_episodes: dict[str, _CachedEpisode] = {}
-            data[str(sid)] = {
+            cached_episodes: dict[str, CachedProbe] = {}
+            data[sid] = {
                 "name": series_data.get("name", ""),
                 "mru": series_data.get("mru"),
                 "episodes": cached_episodes,
             }
             for eid, (cache_time, media_info, subs) in series_data["episodes"].items():
                 if media_info is not None:
-                    cached_episodes[str(eid)] = _probe_to_cache(cache_time, media_info, subs)
+                    cached_episodes[str(eid)] = probe_to_cache(cache_time, media_info, subs)
     try:
         path = cache.CACHE_DIR / "series_probe_cache.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1016,21 +1111,29 @@ def _probe_int(value: _ProbeNumber) -> int:
     return 0 if value is None or value == "" else int(value)
 
 
-def _lang_display_name(code: str) -> str:
-    return {
-        "eng": "English",
-        "spa": "Spanish",
-        "fre": "French",
-        "ger": "German",
-        "por": "Portuguese",
-        "ita": "Italian",
-        "jpn": "Japanese",
-        "kor": "Korean",
-        "chi": "Chinese",
-        "ara": "Arabic",
-        "rus": "Russian",
-        "und": "Unknown",
-    }.get(code, code.upper())
+def _ratio(value: str) -> float:
+    """An ffprobe ``W:H`` ratio as a number; 0 for "0:1" (unknown) or anything unreadable."""
+    try:
+        numerator, denominator = value.split(":")
+        return int(numerator) / int(denominator)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+_LANGUAGE_NAMES: Final = {
+    "eng": "English",
+    "spa": "Spanish",
+    "fre": "French",
+    "ger": "German",
+    "por": "Portuguese",
+    "ita": "Italian",
+    "jpn": "Japanese",
+    "kor": "Korean",
+    "chi": "Chinese",
+    "ara": "Arabic",
+    "rus": "Russian",
+    "und": "Unknown",
+}
 
 
 class _SeriesProbe(TypedDict):
@@ -1042,12 +1145,12 @@ class _SeriesProbe(TypedDict):
 class _CachedSeries(TypedDict, total=False):
     name: str
     mru: int | None
-    episodes: dict[str, _CachedEpisode]
+    episodes: dict[str, CachedProbe]
 
 
 def _cached_probe(
     url: str,
-    series_id: int | None,
+    series_id: str | None,
     episode_id: int | None,
 ) -> tuple[MediaInfo | None, list[SubtitleStream]] | None:
     """The episode's, its series MRU's, or ``url``'s cached probe; None when uncached."""
@@ -1065,7 +1168,7 @@ def _cached_probe(
 
 def _cached_entry(
     url: str,
-    series_id: int | None,
+    series_id: str | None,
     episode_id: int | None,
 ) -> tuple[_ProbeEntry, int | None] | None:
     """The probe ``url`` plays from and the episode it was cached for (None for the URL)."""
@@ -1075,20 +1178,20 @@ def _cached_entry(
         if hit is not None and hit in episodes:
             cache_time, media_info, subtitles = episodes[hit]
             # Another episode's codecs carry over; its bars may not.
-            if hit != episode_id and media_info is not None and media_info.crop is not None:
-                media_info = replace(media_info, crop=None)
+            if hit != episode_id and media_info is not None and media_info.shapes:
+                media_info = replace(media_info, shapes=())
             return (cache_time, media_info, subtitles), hit
     cached = _probe_cache.get(url)
     return None if cached is None else (cached, None)
 
 
-def _with_learned_crop(media_info: MediaInfo, previous: _ProbeEntry | None) -> MediaInfo:
-    """``media_info`` with the crop learned for ``previous``, when its frame is the same."""
-    if previous is None or (old := previous[1]) is None or old.crop is None:
+def _with_learned_shapes(media_info: MediaInfo, previous: _ProbeEntry | None) -> MediaInfo:
+    """``media_info`` with the shapes learned for ``previous``, when its frame is the same."""
+    if previous is None or (old := previous[1]) is None:
         return media_info
     if (old.width, old.height) != (media_info.width, media_info.height):
         return media_info
-    return replace(media_info, crop=old.crop)
+    return replace(media_info, shapes=old.shapes)
 
 
 def _media_info_from_probe(
@@ -1103,6 +1206,7 @@ def _media_info_from_probe(
     audio_tracks: list[AudioTrack] = []
 
     width = height = 0
+    display_aspect = 0.0
     video_bitrate = 0
     interlaced = False
     is_10bit = False
@@ -1117,6 +1221,7 @@ def _media_info_from_probe(
             width = 0 if stream_width is None else stream_width
             stream_height = stream.get("height")
             height = 0 if stream_height is None else stream_height
+            display_aspect = _ratio(stream.get("display_aspect_ratio", ""))
             # Detect interlacing from field_order (tt, bb, tb, bt = interlaced)
             field_order = stream.get("field_order", "").lower()
             interlaced = field_order in ("tt", "bb", "tb", "bt")
@@ -1148,7 +1253,11 @@ def _media_info_from_probe(
                 if idx is not None:
                     tags = stream.get("tags", {})
                     lang = tags.get("language", "und").lower()
-                    name = tags.get("name", "") or tags.get("title", "") or _lang_display_name(lang)
+                    name = (
+                        tags.get("name", "")
+                        or tags.get("title", "")
+                        or _LANGUAGE_NAMES.get(lang, lang.upper())
+                    )
                     subtitles.append(
                         SubtitleStream(
                             index=idx,
@@ -1179,6 +1288,7 @@ def _media_info_from_probe(
         duration=duration,
         width=width,
         height=height,
+        display_aspect=display_aspect,
         video_bitrate=video_bitrate,
         interlaced=interlaced,
         is_10bit=is_10bit,

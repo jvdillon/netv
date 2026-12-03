@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from netv import cache, testing, util
+from netv import cache, playlists, testing, util
 from netv.cache import SourceConfig
 from netv.gateway_catalog import CatalogSnapshot, GatewayCatalog, StreamIdRegistry, _safe_int
 from netv.xtream import ProviderRecord
@@ -236,7 +236,7 @@ def test_catalog_maps_full_public_stream_and_access_ids(
     extra_id = next(k for k, v in snapshot.category_access_ids.items() if v == "source-a_extra")
     assert stream.source_id == "source-a"
     assert stream.source_type == "xtream"
-    assert stream.upstream_id == "7"
+    assert stream.stream_id == "source-a:7"
     assert stream.direct_url == ""
     assert stream.access_group_ids == ("source-a_news", "source-a_extra")
     assert stream.public == {
@@ -254,6 +254,39 @@ def test_catalog_maps_full_public_stream_and_access_ids(
         "tv_archive_duration": 0,
     }
     assert snapshot.streams_by_id == {stream.local_id: stream}
+
+
+def test_catalog_uses_the_guide_ids_playlists_assign(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _serve(
+        monkeypatch,
+        [],
+        [
+            {"stream_id": 7, "name": "News"},
+            {"stream_id": 8, "name": "Sports", "epg_channel_id": "sports.own"},
+        ],
+    )
+    playlists.create(
+        "Picks",
+        channels=[
+            {"stream_id": "source-a:7", "source_id": "source-a", "epg_channel_id": "news.assigned"},
+            {
+                "stream_id": "source-a:8",
+                "source_id": "source-a",
+                "epg_channel_id": "sports.assigned",
+            },
+        ],
+    )
+
+    snapshot = _catalog(tmp_path).get()
+
+    # The XMLTV, the playlist and the stream list all name a channel as the web app does.
+    assert [s.public["epg_channel_id"] for s in snapshot.streams] == [
+        "news.assigned",
+        "sports.own",
+    ]
 
 
 def test_catalog_falls_back_to_primary_category_id(
@@ -381,6 +414,8 @@ def test_an_m3u_channel_keeps_its_id_when_the_playlist_reorders_or_rotates_token
 
 def test_registry_key_formats():
     assert GatewayCatalog._stream_registry_key("s", "xtream", {"stream_id": 9}) == "s:live:9"
+    # Native apps keep these ids: a source-tagged id keys as the provider's own did.
+    assert GatewayCatalog._stream_registry_key("s", "xtream", {"stream_id": "s:9"}) == "s:live:9"
     # An M3U entry with no guide id, name or URL falls back to its stream id.
     digest = hashlib.sha256(b"s_3").hexdigest()
     assert GatewayCatalog._stream_registry_key("s", "m3u", {"stream_id": "s_3"}) == (
@@ -412,16 +447,9 @@ def test_catalog_assigns_distinct_ids_to_colliding_m3u_entries(
     assert snapshot.streams[1].direct_url == "https://streams.example/play?id=2"
 
 
-def test_map_stream_rejects_missing_upstream_id(tmp_path: Path):
-    catalog = _catalog(tmp_path)
-
-    assert catalog._map_stream("s", "xtream", {"stream_id": ""}, 1, {}, "u", "") is None
-
-
 def test_map_stream_without_any_category(tmp_path: Path):
     stream = _catalog(tmp_path)._map_stream("s", "xtream", {"stream_id": 4}, 1, {}, "u", "")
 
-    assert stream is not None
     assert stream.public["category_id"] == ""
     assert stream.public["category_ids"] == []
     assert stream.access_group_ids == ()
@@ -439,6 +467,24 @@ def test_catalog_get_returns_cached_snapshot_within_ttl(
     assert catalog.get() is first
     assert _loads(web) == 1
     assert catalog.get(force=True) is not first
+    assert _loads(web) == 2
+
+
+def test_a_source_edit_reloads_the_catalog_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    web = _serve(monkeypatch, [], [{"stream_id": 1}])
+    catalog = _catalog(tmp_path, ttl_seconds=3600)
+    assert len(catalog.get().streams) == 1
+    # Who may see a source is checked per request; it needs no reload.
+    _configure({**_xtream(), "users": ["someone"]})
+    assert _loads(web) == 1 and len(catalog.get().streams) == 1
+    # A deleted source stops being listed and relayed now, not when the hour is up.
+    _configure()
+    assert catalog.get().streams == []
+    _configure(_xtream())
+    assert len(catalog.get().streams) == 1
     assert _loads(web) == 2
 
 

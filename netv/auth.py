@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable
 from pathlib import Path
-from typing import Final, NamedTuple, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Final, NamedTuple, NotRequired, TypedDict
 
 import base64
 import hashlib
@@ -13,15 +13,18 @@ import ipaddress
 import json
 import re
 import secrets
+import threading
 import time
 
 from cryptography.fernet import Fernet, InvalidToken
 from treekle import MutablePlainTree, ReadError, from_plain, json_loads, mutable, to_plain
 
-from netv.util import atomic_write_json, data_dir, merge_unknown, read_json_object
+from netv import cache
+from netv.util import merge_unknown, read_json_object, update_json_object
 
 
-_CWD: Final[Path] = Path(__file__).resolve().parent
+if TYPE_CHECKING:
+    from starlette.requests import HTTPConnection
 
 
 class UserRecord(TypedDict):
@@ -82,12 +85,6 @@ _SESSION_SECONDS: Final = 86_400 * 7
 _ROUNDS: Final = 600_000
 
 
-APP_DIR = _CWD
-CACHE_DIR = APP_DIR / ".cache"
-SERVER_SETTINGS_FILE = CACHE_DIR / "server_settings.json"
-USERS_DIR = CACHE_DIR / "users"
-
-
 def get_all_usernames() -> list[str]:
     """Get list of all usernames.
 
@@ -127,16 +124,17 @@ def create_user(username: str, password: str, admin: bool = False) -> None:
         password: Plaintext password to hash.
         admin: Grant administrator access; the first account is always admin.
     """
-    settings = read_json_object(_get_settings_file())
-    users = from_plain(settings.get("users", {}), dict[str, UserRecord])
-    # First user is always admin.
-    if len(users) == 0:
-        admin = True
-    users[username] = {"password": _hash_password(password), "admin": admin}
-    _save_users(settings, users)
+    hashed = _hash_password(password)
+
+    def add(users: dict[str, UserRecord], settings: dict[str, MutablePlainTree]) -> bool:
+        del settings
+        # First user is always admin.
+        users[username] = {"password": hashed, "admin": admin or not users}
+        return True
+
+    _change_users(add)
     # Create user directory for per-user settings.
-    user_dir = USERS_DIR / username
-    user_dir.mkdir(parents=True, exist_ok=True)
+    (cache.USERS_DIR / username).mkdir(parents=True, exist_ok=True)
 
 
 def delete_user(username: str) -> bool:
@@ -148,26 +146,23 @@ def delete_user(username: str) -> bool:
     Returns:
         deleted: Whether the account existed.
     """
-    settings_file = _get_settings_file()
-    if not settings_file.exists():
-        return False
-    settings = read_json_object(settings_file)
-    users = from_plain(settings.get("users", {}), dict[str, UserRecord])
-    if username not in users:
-        return False
-    del users[username]
-    _require_an_admin(users)
-    # Drop the user from source assignments so a future account with the same
-    # name does not inherit access.
-    sources = settings.get("sources", [])
-    if isinstance(sources, list):
-        for source in sources:
-            if isinstance(source, dict):
-                assigned = source.get("users")
-                if isinstance(assigned, list) and username in assigned:
-                    source["users"] = [u for u in assigned if u != username]
-    _save_users(settings, users)
-    return True
+
+    def remove(users: dict[str, UserRecord], settings: dict[str, MutablePlainTree]) -> bool:
+        if users.pop(username, None) is None:
+            return False
+        _require_an_admin(users)
+        # Drop the user from source assignments so a future account with the same
+        # name does not inherit access.
+        sources = settings.get("sources", [])
+        if isinstance(sources, list):
+            for source in sources:
+                if isinstance(source, dict):
+                    assigned = source.get("users")
+                    if isinstance(assigned, list) and username in assigned:
+                        source["users"] = [u for u in assigned if u != username]
+        return True
+
+    return _change_users(remove)
 
 
 def verify_password(username: str, password: str) -> bool:
@@ -180,15 +175,23 @@ def verify_password(username: str, password: str) -> bool:
     Returns:
         valid: Whether the account exists and the password matches.
     """
-    settings = read_json_object(_get_settings_file())
-    users = from_plain(settings.get("users", {}), dict[str, UserRecord])
+    record = _user_record(username)
     # An unknown name still costs one hash, so timing does not tell it apart.
-    stored = users[username]["password"] if username in users else _hash_password(password)
-    valid = _verify_hashed_password(password, stored) and username in users
+    stored = record["password"] if record is not None else _hash_password(password)
+    valid = _verify_hashed_password(password, stored) and record is not None
     # An older, cheaper hash is replaced the first time its password is given.
     if valid and not stored.startswith(f"pbkdf2_sha256${_ROUNDS}$"):
-        users[username]["password"] = _hash_password(password)
-        _save_users(settings, users)
+        hashed = _hash_password(password)
+
+        def upgrade(users: dict[str, UserRecord], settings: dict[str, MutablePlainTree]) -> bool:
+            del settings
+            # Unless the password changed while this one was hashed.
+            if username not in users or users[username]["password"] != stored:
+                return False
+            users[username]["password"] = hashed
+            return True
+
+        _change_users(upgrade)
     return valid
 
 
@@ -210,21 +213,21 @@ def change_password(
         changed: Whether the account existed (with a matching current
             password, when one was given) and was updated.
     """
-    settings_file = _get_settings_file()
-    if not settings_file.exists():
-        return False
-    settings = read_json_object(settings_file)
-    users = from_plain(settings.get("users", {}), dict[str, UserRecord])
-    if username not in users:
-        return False
-    if current_password is not None and not _verify_hashed_password(
-        current_password,
-        users[username]["password"],
-    ):
-        return False
-    users[username]["password"] = _hash_password(new_password)
-    _save_users(settings, users)
-    return True
+    hashed = _hash_password(new_password)
+
+    def change(users: dict[str, UserRecord], settings: dict[str, MutablePlainTree]) -> bool:
+        del settings
+        if username not in users:
+            return False
+        if current_password is not None and not _verify_hashed_password(
+            current_password,
+            users[username]["password"],
+        ):
+            return False
+        users[username]["password"] = hashed
+        return True
+
+    return _change_users(change)
 
 
 def is_admin(username: str) -> bool:
@@ -246,17 +249,16 @@ def set_admin(username: str, admin: bool) -> bool:
     Returns:
         changed: Whether the account existed and was updated.
     """
-    settings_file = _get_settings_file()
-    if not settings_file.exists():
-        return False
-    settings = read_json_object(settings_file)
-    users = from_plain(settings.get("users", {}), dict[str, UserRecord])
-    if username not in users:
-        return False
-    users[username]["admin"] = admin
-    _require_an_admin(users)
-    _save_users(settings, users)
-    return True
+
+    def change(users: dict[str, UserRecord], settings: dict[str, MutablePlainTree]) -> bool:
+        del settings
+        if username not in users:
+            return False
+        users[username]["admin"] = admin
+        _require_an_admin(users)
+        return True
+
+    return _change_users(change)
 
 
 def get_users_with_admin() -> list[UserSummary]:
@@ -278,6 +280,39 @@ def get_users_with_admin() -> list[UserSummary]:
             dict[str, UserRecord],
         ).items()
     ]
+
+
+def unavailable_groups(username: str) -> set[str]:
+    """A user's blocked groups, plus every group of the sources not assigned to them.
+
+    Args:
+        username: Account to look up.
+
+    Returns:
+        groups: ``source:``, ``movies:``, ``series:`` and ``cat:`` entries.
+    """
+    groups = set(get_user_limits(username)["unavailable_groups"])
+    for source_id in cache.hidden_source_ids(username, is_admin(username)):
+        groups.update((f"source:{source_id}", f"movies:{source_id}", f"series:{source_id}"))
+    return groups
+
+
+def live_allowed(source_id: str, category_ids: Iterable[str], unavailable: Collection[str]) -> bool:
+    """Whether a live stream or category passes a user's restrictions, everywhere it is listed.
+
+    Restrictions block; nothing else does. A stream in no category goes only with its source.
+
+    Args:
+        source_id: The source listing it.
+        category_ids: Its categories' ids, as restrictions name them.
+        unavailable: The user's ``unavailable_groups``.
+
+    Returns:
+        allowed: Whether neither its source nor any of its categories is blocked.
+    """
+    return f"source:{source_id}" not in unavailable and not any(
+        f"cat:{c}" in unavailable for c in category_ids
+    )
 
 
 def get_user_limits(username: str) -> UserLimits:
@@ -316,19 +351,18 @@ def set_user_limits(
     Returns:
         changed: Whether the account existed and was updated.
     """
-    settings_file = _get_settings_file()
-    if not settings_file.exists():
-        return False
-    settings = read_json_object(settings_file)
-    users = from_plain(settings.get("users", {}), dict[str, UserRecord])
-    if username not in users:
-        return False
-    if max_streams_per_source is not None:
-        users[username]["max_streams_per_source"] = max_streams_per_source
-    if unavailable_groups is not None:
-        users[username]["unavailable_groups"] = unavailable_groups
-    _save_users(settings, users)
-    return True
+
+    def change(users: dict[str, UserRecord], settings: dict[str, MutablePlainTree]) -> bool:
+        del settings
+        if username not in users:
+            return False
+        if max_streams_per_source is not None:
+            users[username]["max_streams_per_source"] = max_streams_per_source
+        if unavailable_groups is not None:
+            users[username]["unavailable_groups"] = unavailable_groups
+        return True
+
+    return _change_users(change)
 
 
 def set_lan_only(username: str, *, lan_only: bool) -> bool:
@@ -341,16 +375,15 @@ def set_lan_only(username: str, *, lan_only: bool) -> bool:
     Returns:
         changed: Whether the account existed and was updated.
     """
-    settings_file = _get_settings_file()
-    if not settings_file.exists():
-        return False
-    settings = read_json_object(settings_file)
-    users = from_plain(settings.get("users", {}), dict[str, UserRecord])
-    if username not in users:
-        return False
-    users[username]["lan_only"] = lan_only
-    _save_users(settings, users)
-    return True
+
+    def change(users: dict[str, UserRecord], settings: dict[str, MutablePlainTree]) -> bool:
+        del settings
+        if username not in users:
+            return False
+        users[username]["lan_only"] = lan_only
+        return True
+
+    return _change_users(change)
 
 
 def allowed_from(username: str, address: str) -> bool:
@@ -413,9 +446,10 @@ def set_home_networks(networks: list[str]) -> bool:
             ipaddress.ip_network(network, strict=False)
     except ValueError:
         return False
-    settings = read_json_object(_get_settings_file())
-    settings["home_networks"] = list(networks)
-    atomic_write_json(_get_settings_file(), settings)
+    update_json_object(
+        _get_settings_file(),
+        lambda settings: settings.update(home_networks=list[MutablePlainTree](networks)),
+    )
     return True
 
 
@@ -440,6 +474,100 @@ def session_user(token: str, address: str) -> TokenClaims | None:
     if mark is None or not hmac.compare_digest(mark, _password_mark(record["password"])):
         return None
     return claims
+
+
+def client_address(request: HTTPConnection) -> str:
+    """The client's IP address; "" when the server was not told one.
+
+    uvicorn takes it from a trusted proxy's header. The web app and the gateway
+    both read it here, so a missing address is one key, and never a home one.
+
+    Args:
+        request: The client's request or connection.
+
+    Returns:
+        address: Its IP address, or "".
+    """
+    return request.client.host if request.client else ""
+
+
+class LoginGuard:
+    """Failed sign-ins, so guessing passwords soon stops being answered.
+
+    The web login and the gateway each keep one. Within ``window_sec``, an
+    address is refused after ``max_client_failures``, and an account after
+    ``max_account_failures`` from away: guesses spread over many addresses still
+    add up, yet no stranger locks an account's owner out at home. A sign-in
+    clears its address's failures. At most ``max_keys`` addresses and accounts
+    are kept, the stalest dropped first.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_sec: float = 300,
+        max_client_failures: int = 10,
+        max_account_failures: int = 20,
+        max_keys: int = 1024,
+    ) -> None:
+        self.window_sec = window_sec
+        self.max_client_failures = max_client_failures
+        self.max_account_failures = max_account_failures
+        self.max_keys = max_keys
+        self._lock = threading.Lock()
+        self._clients: dict[str, list[float]] = {}
+        self._accounts: dict[str, list[float]] = {}
+
+    def blocked(self, address: str, username: str) -> bool:
+        """Whether a sign-in from ``address`` to ``username`` is refused unchecked.
+
+        Args:
+            address: The client's IP address.
+            username: Account the sign-in names.
+
+        Returns:
+            blocked: True when the address, or from away the account, failed too often.
+        """
+        with self._lock:
+            cutoff = time.monotonic() - self.window_sec
+            self._clients = self._recent(self._clients, cutoff)
+            self._accounts = self._recent(self._accounts, cutoff)
+            return len(self._clients.get(address, [])) >= self.max_client_failures or (
+                not is_home_address(address)
+                and len(self._accounts.get(username, [])) >= self.max_account_failures
+            )
+
+    def record(self, address: str, username: str, *, valid: bool) -> None:
+        """Note a sign-in's outcome; a failure from away counts against the account.
+
+        Args:
+            address: The client's IP address.
+            username: Account the sign-in named.
+            valid: Whether it succeeded, which clears the address's failures.
+        """
+        with self._lock:
+            if valid:
+                self._clients.pop(address, None)
+                return
+            now = time.monotonic()
+            self._note(self._clients, address, now)
+            if not is_home_address(address):
+                self._note(self._accounts, username, now)
+
+    @classmethod
+    def _recent(cls, failures: dict[str, list[float]], cutoff: float) -> dict[str, list[float]]:
+        """``failures`` without the times at or before ``cutoff``, or keys left with none."""
+        return {
+            key: [t for t in times if t > cutoff]
+            for key, times in failures.items()
+            if any(t > cutoff for t in times)
+        }
+
+    def _note(self, failures: dict[str, list[float]], key: str, now: float) -> None:
+        """Record a failure for ``key``, dropping the stalest key to stay within bounds."""
+        if key not in failures and len(failures) >= self.max_keys:
+            del failures[min(failures, key=lambda k: failures[k][-1])]
+        failures.setdefault(key, []).append(now)
 
 
 _HEX_DIGITS = frozenset("0123456789abcdef")
@@ -519,9 +647,12 @@ class StreamTarget(NamedTuple):
     username: str
     url: str
     lan: bool  # Whether the stream started on the home network.
+    # The configured source that listed it, whose access and stream limits apply;
+    # "" for a URL no source lists.
+    source_id: str
 
 
-def stream_ref(username: str, url: str, *, lan: bool = False) -> str:
+def stream_ref(username: str, url: str, *, source_id: str, lan: bool = False) -> str:
     """An opaque reference to an upstream URL, issued to ``username``.
 
     Upstream URLs carry the provider's account and password, so browsers get this
@@ -532,15 +663,16 @@ def stream_ref(username: str, url: str, *, lan: bool = False) -> str:
     Args:
         username: Viewer the stream is issued to.
         url: Upstream media URL.
+        source_id: The source that listed it; a client cannot claim another.
         lan: Whether the stream started on the home network.
 
     Returns:
         ref: URL-safe text.
     """
-    return stream_ref_issuer(username, lan=lan)(url)
+    return stream_ref_issuer(username, lan=lan)(url, source_id)
 
 
-def stream_ref_issuer(username: str, *, lan: bool) -> Callable[[str], str]:
+def stream_ref_issuer(username: str, *, lan: bool) -> Callable[[str, str], str]:
     """``stream_ref`` for many URLs, such as a playlist's, reading the account once.
 
     Args:
@@ -548,15 +680,17 @@ def stream_ref_issuer(username: str, *, lan: bool) -> Callable[[str], str]:
         lan: Whether the streams started on the home network.
 
     Returns:
-        issue: Maps an upstream URL to its ref.
+        issue: Maps an upstream URL and its source to its ref.
     """
     record = _user_record(username)
     mark = "" if record is None else _password_mark(record["password"])
     cipher = _stream_cipher()
 
-    def issue(url: str) -> str:
-        data = json.dumps([username, url, mark, lan], separators=(",", ":")).encode()
-        return cipher.encrypt(data).decode().rstrip("=")
+    def issue(url: str, source_id: str) -> str:
+        fields = [username, url, mark, lan, source_id]
+        return (
+            cipher.encrypt(json.dumps(fields, separators=(",", ":")).encode()).decode().rstrip("=")
+        )
 
     return issue
 
@@ -575,13 +709,16 @@ def stream_ref_target(ref: str) -> StreamTarget | None:
         padded = ref.encode("ascii") + b"=" * (-len(ref) % 4)
         data = _stream_cipher().decrypt(padded, ttl=_SESSION_SECONDS)
         # An earlier release's refs held fewer fields.
-        username, url, mark, lan = json_loads(data.decode(), tuple[str, str, str, bool])
+        username, url, mark, lan, source_id = json_loads(
+            data.decode(),
+            tuple[str, str, str, bool, str],
+        )
     except (InvalidToken, UnicodeEncodeError, ReadError):
         return None
     record = _user_record(username)
     if record is None or not hmac.compare_digest(mark, _password_mark(record["password"])):
         return None
-    return StreamTarget(username, url, lan)
+    return StreamTarget(username, url, lan, source_id)
 
 
 def _stream_cipher() -> Fernet:
@@ -590,16 +727,9 @@ def _stream_cipher() -> Fernet:
 
 
 def _get_settings_file() -> Path:
-    """Resolve legacy storage without replacing caller-supplied paths."""
-    global CACHE_DIR, SERVER_SETTINGS_FILE, USERS_DIR
-    default_dir = APP_DIR / ".cache"
-    if default_dir == CACHE_DIR:
-        CACHE_DIR = data_dir(APP_DIR)
-    if default_dir / "server_settings.json" == SERVER_SETTINGS_FILE:
-        SERVER_SETTINGS_FILE = CACHE_DIR / "server_settings.json"
-    if default_dir / "users" == USERS_DIR:
-        USERS_DIR = CACHE_DIR / "users"
-    return SERVER_SETTINGS_FILE
+    """The settings file, which ``cache`` owns: accounts live beside the settings."""
+    cache.initialize_paths()
+    return cache.SERVER_SETTINGS_FILE
 
 
 _secret_key_cache: tuple[Path, str] | None = None
@@ -612,12 +742,14 @@ def _get_secret_key() -> str:
     # Pages sign every poster URL, so reading the settings file per call stalls renders.
     if _secret_key_cache is not None and _secret_key_cache[0] == settings_file:
         return _secret_key_cache[1]
-    settings = read_json_object(settings_file)
-    key = settings.get("secret_key")
-    if not isinstance(key, str):
-        key = secrets.token_hex(32)
-        settings["secret_key"] = key
-        atomic_write_json(settings_file, settings)
+
+    def secret_key(settings: dict[str, MutablePlainTree]) -> str:
+        key = settings.get("secret_key")
+        if not isinstance(key, str):
+            key = settings["secret_key"] = secrets.token_hex(32)
+        return key
+
+    key = update_json_object(settings_file, secret_key)
     _secret_key_cache = (settings_file, key)
     return key
 
@@ -653,14 +785,23 @@ def _verify_hashed_password(password: str, hashed: str) -> bool:
 
 # Unknown keys survive both beside ``users`` and inside each user's record; a deleted
 # user, or an owned key the record no longer has, is removed.
-def _save_users(settings: dict[str, MutablePlainTree], users: dict[str, UserRecord]) -> None:
-    """Write ``users`` into the raw settings tree, keeping keys this release does not know."""
-    settings["users"] = merge_unknown(
-        settings.get("users"),
-        mutable(to_plain(users)),
-        dict[str, UserRecord],
-    )
-    atomic_write_json(_get_settings_file(), settings)
+def _change_users(
+    change: Callable[[dict[str, UserRecord], dict[str, MutablePlainTree]], bool],
+) -> bool:
+    """Apply ``change`` to the stored accounts and raw settings, under the settings lock."""
+
+    def apply(settings: dict[str, MutablePlainTree]) -> bool:
+        users = from_plain(settings.get("users", {}), dict[str, UserRecord])
+        if not change(users, settings):
+            return False
+        settings["users"] = merge_unknown(
+            settings.get("users"),
+            mutable(to_plain(users)),
+            dict[str, UserRecord],
+        )
+        return True
+
+    return update_json_object(_get_settings_file(), apply)
 
 
 def _require_an_admin(users: dict[str, UserRecord]) -> None:

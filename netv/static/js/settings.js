@@ -22,10 +22,26 @@
     setTimeout(() => el.classList.remove("ring-2", cls), success ? 500 : 1000);
   }
 
+  // Whether the server took the request. An expired session is redirected to the
+  // login page, which fetch follows to a 200 that saved nothing.
+  function succeeded(resp) {
+    return !!resp?.ok && !resp.redirected;
+  }
+
+  // Why a request failed: the server's JSON detail when it sent one.
+  async function failureMessage(resp) {
+    if (resp?.redirected) return "Signed out: sign in again.";
+    try {
+      const { detail } = await resp.json();
+      if (typeof detail === "string") return detail;
+    } catch {}
+    return `Request failed (${resp?.status})`;
+  }
+
   async function saveWithFeedback(url, options, feedbackEl) {
     try {
       const resp = await fetch(url, options);
-      showFeedback(feedbackEl, resp.ok);
+      showFeedback(feedbackEl, succeeded(resp));
       return resp;
     } catch (e) {
       console.error("Save failed:", e);
@@ -211,11 +227,12 @@
         method: "POST",
         body: form,
       });
+      // Deleting yourself ends your session, so the login page is success here.
       if (resp.ok || resp.redirected) {
         window.location.href = "/login";
       } else {
-        const data = await resp.json();
-        if (msgEl) msgEl.textContent = data.detail || "Failed";
+        const message = await failureMessage(resp);
+        if (msgEl) msgEl.textContent = message;
       }
     } catch (e) {
       console.error("Delete self failed:", e);
@@ -300,7 +317,7 @@
           const resp = await fetch(`/settings/delete/${sourceId}`, {
             method: "POST",
           });
-          if (resp.ok) location.reload();
+          if (succeeded(resp)) location.reload();
           else throw new Error("Delete failed");
         } catch {
           btn.disabled = false;
@@ -532,28 +549,20 @@
 
     const ccStyle = cfg.ccStyle || {};
 
-    function hexToRgba(hex, opacity) {
-      if (hex === "transparent") return "transparent";
-      const r = parseInt(hex.slice(1, 3), 16);
-      const g = parseInt(hex.slice(3, 5), 16);
-      const b = parseInt(hex.slice(5, 7), 16);
-      return `rgba(${r},${g},${b},${opacity})`;
-    }
-
     function updatePreview() {
       if (!preview) return;
-      preview.style.color = hexToRgba(ccStyle.cc_color || "#ffffff", 1);
-      preview.style.textShadow = ccStyle.cc_shadow || "0 0 4px black, 0 0 4px black";
-      preview.style.backgroundColor = hexToRgba(
-        ccStyle.cc_bg || "#000000",
-        ccStyle.cc_bg_opacity ?? 0.5,
-      );
-      preview.style.fontSize = ccStyle.cc_size || "1em";
-      preview.style.fontFamily = ccStyle.cc_font || "inherit";
+      const css = window.NetvCaptionStyle.css(ccStyle);
+      preview.style.color = css.color;
+      preview.style.textShadow = css.shadow;
+      preview.style.backgroundColor = css.background;
+      preview.style.fontSize = css.size;
+      preview.style.fontFamily = css.font;
     }
 
+    const shown = window.NetvCaptionStyle.resolved(ccStyle);
     selects.forEach((sel) => {
-      if (ccStyle[sel.dataset.setting]) sel.value = ccStyle[sel.dataset.setting];
+      if (shown[sel.dataset.setting] !== undefined)
+        sel.value = String(shown[sel.dataset.setting]);
       sel.addEventListener("change", async function () {
         ccStyle[this.dataset.setting] = this.value;
         updatePreview();
@@ -573,7 +582,7 @@
 
     const audioSelect = document.getElementById("audio-lang-pref");
     if (audioSelect) {
-      audioSelect.value = cfg.audioLang ?? "en";
+      audioSelect.value = cfg.audioLang;
       audioSelect.addEventListener("change", async function () {
         await saveWithFeedback(
           "/api/user-prefs",
@@ -652,7 +661,7 @@
     const transcodeInputs = [
       ...container.querySelectorAll(".setting-input"),
       ...document.querySelectorAll(
-        'input[name="probe_live"], input[name="probe_movies"], input[name="probe_series"]',
+        'input[name="probe_movies"], input[name="probe_series"]',
       ),
       document.querySelector('input[name="transcode_dir"]'),
     ].filter(Boolean);
@@ -795,7 +804,7 @@
         { method: "POST" },
         clearBtn,
       );
-      clearBtn.textContent = resp?.ok ? "Deleted!" : "Failed";
+      clearBtn.textContent = succeeded(resp) ? "Deleted!" : "Failed";
       setTimeout(() => {
         clearBtn.textContent = "Delete";
         clearBtn.disabled = false;
@@ -848,7 +857,7 @@
             movieRows +
             series
               .map((s) => {
-                const name = escapeHtml(s.name) || `Series ${s.series_id}`;
+                const name = escapeHtml(s.name) || `Series ${escapeHtml(s.series_id)}`;
                 const episodes = s.episodes || [];
                 const mruEp =
                   s.mru != null ? episodes.find((ep) => ep.episode_id === s.mru) : null;
@@ -866,7 +875,7 @@
                     <span class="text-gray-500 ml-2">${escapeHtml(s.video_codec || "")}/${escapeHtml(s.audio_codec || "")}</span>
                     ${s.subtitle_count > 0 ? `<span class="text-gray-500 ml-1">+${s.subtitle_count} subs</span>` : ""}
                   </div>
-                  <button class="clear-series px-2 py-1 text-xs bg-gray-600 hover:bg-red-600 rounded ml-2" data-series="${s.series_id}">Clear</button>
+                  <button class="clear-series px-2 py-1 text-xs bg-gray-600 hover:bg-red-600 rounded ml-2" data-series="${escapeHtml(s.series_id)}">Clear</button>
                 </summary>
                 <div class="p-2 pt-0 border-t border-gray-600 max-h-48 overflow-y-auto">
                   ${
@@ -874,7 +883,7 @@
                       ? `
                     <div class="flex items-center justify-between py-1 text-xs text-blue-400 border-b border-gray-600 mb-1 pb-1">
                       <span class="truncate mr-2">MRU: ${mruName}</span>
-                      <button class="clear-mru flex-shrink-0 px-1.5 py-0.5 bg-gray-600 hover:bg-red-600 rounded" data-series="${s.series_id}">×</button>
+                      <button class="clear-mru flex-shrink-0 px-1.5 py-0.5 bg-gray-600 hover:bg-red-600 rounded" data-series="${escapeHtml(s.series_id)}">×</button>
                     </div>
                   `
                       : ""
@@ -884,7 +893,7 @@
                       (ep) => `
                     <div class="flex items-center justify-between py-1 text-xs text-gray-400">
                       <span class="truncate mr-2">${escapeHtml(ep.name) || `Episode ${ep.episode_id}`}${ep.duration ? ` (${formatDuration(ep.duration)})` : ""}${ep.subtitle_count ? ` +${ep.subtitle_count} subs` : ""}</span>
-                      <button class="clear-episode flex-shrink-0 px-1.5 py-0.5 bg-gray-600 hover:bg-red-600 rounded" data-series="${s.series_id}" data-episode="${ep.episode_id}">×</button>
+                      <button class="clear-episode flex-shrink-0 px-1.5 py-0.5 bg-gray-600 hover:bg-red-600 rounded" data-series="${escapeHtml(s.series_id)}" data-episode="${escapeHtml(String(ep.episode_id))}">×</button>
                     </div>
                   `,
                     )
@@ -916,16 +925,19 @@
           { method: "POST" },
         ).then(() => loadCache());
       } else if (btn.classList.contains("clear-series")) {
-        fetch(`/settings/probe-cache/clear/${btn.dataset.series}`, {
+        fetch(`/settings/probe-cache/clear/${encodeURIComponent(btn.dataset.series)}`, {
           method: "POST",
         }).then(() => loadCache());
       } else if (btn.classList.contains("clear-mru")) {
-        fetch(`/settings/probe-cache/clear-mru/${btn.dataset.series}`, {
-          method: "POST",
-        }).then(() => loadCache());
+        fetch(
+          `/settings/probe-cache/clear-mru/${encodeURIComponent(btn.dataset.series)}`,
+          {
+            method: "POST",
+          },
+        ).then(() => loadCache());
       } else if (btn.classList.contains("clear-episode")) {
         fetch(
-          `/settings/probe-cache/clear/${btn.dataset.series}?episode_id=${btn.dataset.episode}`,
+          `/settings/probe-cache/clear/${encodeURIComponent(btn.dataset.series)}?episode_id=${encodeURIComponent(btn.dataset.episode)}`,
           { method: "POST" },
         ).then(() => loadCache());
       }
@@ -1064,7 +1076,7 @@
             method: "POST",
             body: form,
           });
-          if (resp.ok) {
+          if (succeeded(resp)) {
             if (msgEl) {
               msgEl.textContent = "Added";
               msgEl.className = "text-sm text-green-400";
@@ -1072,9 +1084,9 @@
             this.reset();
             setTimeout(() => location.reload(), 500);
           } else {
-            const data = await resp.json();
+            const message = await failureMessage(resp);
             if (msgEl) {
-              msgEl.textContent = data.detail || "Failed";
+              msgEl.textContent = message;
               msgEl.className = "text-sm text-red-400";
             }
           }
@@ -1107,7 +1119,7 @@
           { method: "POST", body: form },
           this,
         );
-        if (resp?.ok) this.value = "";
+        if (succeeded(resp)) this.value = "";
       });
     });
 
@@ -1123,7 +1135,7 @@
             method: "POST",
             body: form,
           });
-          if (resp.ok) location.reload();
+          if (succeeded(resp)) location.reload();
           else this.checked = !this.checked;
         } catch (e) {
           console.error("Admin toggle failed:", e);
@@ -1138,8 +1150,12 @@
         const body = new FormData();
         body.append("service", form.dataset.service);
         body.append("key", key);
-        const resp = await fetch("/settings/api-keys", { method: "POST", body });
-        if (resp.ok) location.reload();
+        const resp = await saveWithFeedback(
+          "/settings/api-keys",
+          { method: "POST", body },
+          form.elements.key,
+        );
+        if (succeeded(resp)) location.reload();
       }
       form.addEventListener("submit", (e) => {
         e.preventDefault();
@@ -1153,15 +1169,16 @@
     const homeForm = document.getElementById("home-networks-form");
     homeForm?.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const resp = await fetch("/settings/home-networks", {
-        method: "POST",
-        body: new FormData(homeForm),
-      });
+      const resp = await saveWithFeedback(
+        "/settings/home-networks",
+        { method: "POST", body: new FormData(homeForm) },
+        null,
+      );
       const msg = document.getElementById("home-networks-msg");
-      if (resp.ok) {
+      if (succeeded(resp)) {
         location.reload();
       } else if (msg) {
-        msg.textContent = (await resp.json()).detail;
+        msg.textContent = await failureMessage(resp);
         msg.classList.remove("hidden");
       }
     });
@@ -1178,7 +1195,7 @@
             method: "POST",
             body: form,
           });
-          if (!resp.ok) this.checked = !this.checked;
+          if (!succeeded(resp)) this.checked = !this.checked;
         } catch (e) {
           console.error("LAN-only toggle failed:", e);
           this.checked = !this.checked;

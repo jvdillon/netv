@@ -1,4 +1,7 @@
 {% extends "base.html" %}
+{# Every guide link: no cats keeps the saved selection, an empty one shows all.
+   Top level, not in a block: the content and scripts blocks both use it. #}
+{% macro guide_href(at, cats=none) %}/guide?offset={{ at }}{% if cats is not none %}&cats={{ cats | urlencode }}{% endif %}{% endmacro %}
 {% block title %}Live TV - neTV{% endblock %}
 
 {% block head_extra %}
@@ -52,7 +55,7 @@
 
 {% block content %}
 {% macro cat_chip(id, name, count) %}
-    <a href="/guide?offset={{ offset }}&cats={{ id | urlencode }}" data-nav="cat" tabindex="0"
+    <a href="{{ guide_href(offset, id) }}" data-nav="cat" tabindex="0"
        class="px-3 py-1 rounded-full text-xs whitespace-nowrap focusable focus:outline-none focus:ring-2 focus:ring-blue-500
               {% if (selected_id or '') == id %}bg-blue-600 text-white{% else %}bg-gray-800 text-gray-300 hover:bg-gray-700{% endif %}"
        {% if (selected_id or '') == id %}data-initial-focus aria-current="page"{% endif %} title="{{ name }}">{{ name }}
@@ -67,15 +70,15 @@
       <span class="text-xs text-gray-500 flex-shrink-0">{{ total_count | default(channel_count) }} channels</span>
     </div>
     <div class="flex gap-1">
-      <a href="/guide?offset={{ offset - 3 }}{% if cats_param %}&cats={{ cats_param }}{% endif %}"
+      <a href="{{ guide_href(offset - 3, cats_param or none) }}"
          class="px-2 py-1 text-xs bg-gray-600 hover:bg-gray-500 rounded focusable" tabindex="0">
         &larr; Earlier
       </a>
-      <a href="/guide?offset=0{% if cats_param %}&cats={{ cats_param }}{% endif %}"
+      <a href="{{ guide_href(0, cats_param or none) }}"
          class="px-2 py-1 text-xs bg-blue-600 hover:bg-blue-700 rounded focusable" tabindex="0">
         Now
       </a>
-      <a href="/guide?offset={{ offset + 3 }}{% if cats_param %}&cats={{ cats_param }}{% endif %}"
+      <a href="{{ guide_href(offset + 3, cats_param or none) }}"
          class="px-2 py-1 text-xs bg-gray-600 hover:bg-gray-500 rounded focusable" tabindex="0">
         Later &rarr;
       </a>
@@ -124,11 +127,12 @@
       <span class="text-[10px] text-gray-500 flex-shrink-0">{{ total_count | default(channel_count) }}</span>
     </div>
     <div class="flex gap-1">
-      <a href="/guide?offset={{ offset - 2 }}{% if cats_param %}&cats={{ cats_param }}{% endif %}"
+      {# The mobile layout shows two hours (main.py window_end_mobile), so it steps by two. #}
+      <a href="{{ guide_href(offset - 2, cats_param or none) }}"
          class="px-1 py-0.5 text-[10px] bg-gray-700 rounded focusable" tabindex="0">◀</a>
-      <a href="/guide?offset=0{% if cats_param %}&cats={{ cats_param }}{% endif %}"
+      <a href="{{ guide_href(0, cats_param or none) }}"
          class="px-1 py-0.5 text-[10px] bg-blue-600 rounded focusable" tabindex="0">Now</a>
-      <a href="/guide?offset={{ offset + 2 }}{% if cats_param %}&cats={{ cats_param }}{% endif %}"
+      <a href="{{ guide_href(offset + 2, cats_param or none) }}"
          class="px-1 py-0.5 text-[10px] bg-gray-700 rounded focusable" tabindex="0">▶</a>
     </div>
   </div>
@@ -443,7 +447,7 @@ localizeGuideTimes(document);
       case 'ArrowLeft':
         if (col > -1) focusCell(row, col - 1);
         else if (selectedCat()) selectedCat().focus();
-        else window.location.href = `/guide?offset={{ offset - 3 }}{% if cats_param %}&cats={{ cats_param }}{% endif %}`;
+        else window.location.href = `{{ guide_href(offset - 3, cats_param or none) }}`;
         break;
       case 'ArrowRight':
         if (col < getVisiblePrograms(row).length - 1) focusCell(row, col + 1);

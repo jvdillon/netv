@@ -193,6 +193,21 @@ def test_filtered_xmltv_merges_streams_sharing_channel(tmp_path: Path):
     assert titles == ["Allowed Programme", "Standalone EPG Programme"]
 
 
+def test_filtered_xmltv_lists_a_shared_channel_as_its_first_stream_plays_it(tmp_path: Path):
+    now = datetime(2026, 8, 29, 18, tzinfo=timezone.utc)
+    database = tmp_path / "epg.db"
+    _create_epg_database(database, now)
+
+    content = build_filtered_xmltv(
+        database,
+        [_stream(2, "allowed.channel", source_id="source-b"), _stream(1, "allowed.channel")],
+        now=now,
+    )
+
+    titles = [p.findtext("title") for p in ET.fromstring(content).findall("programme")]
+    assert titles == ["Wrong Source Programme", "Standalone EPG Programme"]
+
+
 def test_filtered_xmltv_omits_empty_icon_and_strips_control_characters(tmp_path: Path):
     now = datetime(2026, 8, 29, 18, tzinfo=timezone.utc)
     database = tmp_path / "epg.db"
@@ -216,7 +231,7 @@ def test_filtered_xmltv_omits_empty_icon_and_strips_control_characters(tmp_path:
         local_id=9,
         source_id="source-a",
         source_type="xtream",
-        upstream_id="9",
+        stream_id="9",
         direct_url="",
         access_group_ids=(),
         public={"epg_channel_id": "bare.channel"},
@@ -337,7 +352,7 @@ def _stream(
         local_id=local_id,
         source_id=source_id,
         source_type="xtream",
-        upstream_id=str(local_id),
+        stream_id=str(local_id),
         direct_url="",
         access_group_ids=("category-a",),
         public={

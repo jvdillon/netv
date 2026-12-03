@@ -640,7 +640,7 @@
         {% for kind, label, chosen in [('live', 'Live TV', bars_live), ('vod', 'Movies &amp; Series', bars_vod)] %}
         <div class="flex gap-4 flex-wrap items-center mb-1">
           <span class="text-sm w-32">{{ label | safe }}</span>
-          {% for value, name in [('show', 'Show'), ('hide', 'Hide in player'), ('cut', 'Cut on server')] %}
+          {% for value, name in [('show', 'Show'), ('cut', 'Cut')] %}
           <label class="flex items-center gap-2 text-sm">
             <input type="radio" name="bars_{{ kind }}" value="{{ value }}" {% if chosen == value %}checked{% endif %}
                    class="setting-input w-4 h-4 bg-gray-700 border-gray-600 text-blue-500 focus:ring-blue-500">
@@ -649,7 +649,7 @@
           {% endfor %}
         </div>
         {% endfor %}
-        <p class="text-xs text-gray-400 mt-1">Hide in player: the web player crops the bars; casting and other apps still show them. Cut on server: the transcode removes them, for every client; a live channel restarts its encoder, a brief skip, whenever its picture shape changes.</p>
+        <p class="text-xs text-gray-400 mt-1">Cut: the transcode removes them, for every client; a stream restarts its encoder, a brief skip, whenever its picture shape changes.</p>
       </div>
       <div>
         <label class="block text-sm font-medium mb-2">VOD Transcode Cache (minutes)</label>
@@ -734,11 +734,6 @@
     <div class="mb-4">
       <label class="block text-sm font-medium mb-2">Probe Media (detect codecs/subs)</label>
       <div class="flex gap-4">
-        <label class="flex items-center gap-2">
-          <input type="checkbox" name="probe_live" {% if probe_live %}checked{% endif %}
-                 class="setting-input w-4 h-4 bg-gray-700 border-gray-600 text-blue-500 focus:ring-blue-500 rounded">
-          <span>Live TV</span>
-        </label>
         <label class="flex items-center gap-2">
           <input type="checkbox" name="probe_movies" {% if probe_movies %}checked{% endif %}
                  class="setting-input w-4 h-4 bg-gray-700 border-gray-600 text-blue-500 focus:ring-blue-500 rounded">
@@ -1082,5 +1077,6 @@ window.SETTINGS_CONFIG = {
   audioLang: {{ audio_lang | tojson | safe }}
 };
 </script>
+<script src="/static/js/caption-style.js"></script>
 <script src="/static/js/settings.js"></script>
 {% endblock %}

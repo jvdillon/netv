@@ -22,7 +22,12 @@ import time
 from treekle import MutablePlainTree, ReadError, from_plain, json_loads
 
 from netv import credentials
-from netv.util import atomic_write_json, data_dir, read_json_object, write_json_object
+from netv.util import (
+    atomic_write_json,
+    data_dir,
+    read_json_object,
+    write_json_object,
+)
 from netv.xtream import ProviderRecord
 
 
@@ -41,9 +46,10 @@ HwAccel: TypeAlias = Literal[
 
 # The settings page's choices; a stored value outside them fails to load.
 MaxResolution: TypeAlias = Literal["4k", "1080p", "720p", "480p"]
-# A picture's black bars: "show" plays the whole frame, "hide" finds the bars and the
-# player hides them, "cut" removes them from the encoded pixels.
-BarsMode: TypeAlias = Literal["show", "hide", "cut"]
+Quality: TypeAlias = Literal["high", "medium", "low"]
+# A picture's black bars: "show" plays the whole frame, "cut" removes them from the
+# encoded pixels.
+BarsMode: TypeAlias = Literal["show", "cut"]
 
 
 class SourceConfig(TypedDict):
@@ -72,7 +78,6 @@ class ServerSettings(TypedDict):
     vod_transcode_cache_mins: int
     live_dvr_mins: int
     transcode_dir: str
-    probe_live: bool
     probe_movies: bool
     probe_series: bool
     sources: list[SourceConfig]
@@ -80,11 +85,9 @@ class ServerSettings(TypedDict):
     user_agent_custom: str
     bars_live: BarsMode
     bars_vod: BarsMode
-    max_resolution: NotRequired[MaxResolution]
-    quality: NotRequired[str]
+    max_resolution: MaxResolution
+    quality: Quality
     sr_model: NotRequired[str]
-    vod_order: NotRequired[list[str]]
-    series_order: NotRequired[list[str]]
     # Other services' keys by service, such as "tmdb"; never sent to a browser.
     api_keys: NotRequired[dict[str, str]]
     # ``users`` and ``secret_key`` live in this file too; auth owns and writes them.
@@ -108,15 +111,17 @@ class UserSettings(TypedDict):
     # The browser defines favorite entries; the server stores them verbatim.
     favorites: dict[str, dict[str, MutablePlainTree]]
     cc_lang: str
-    audio_lang: NotRequired[str]  # ISO 639-1; "" plays the track the file marks default.
+    audio_lang: str  # ISO 639-1; "" plays the track the file marks default.
     cc_style: dict[str, MutablePlainTree]
     cast_host: str
-    vod_filter: NotRequired[list[str]]
-    series_filter: NotRequired[list[str]]
-    guide_selected_cats: NotRequired[list[str] | None]  # None selects all channels.
-    virtual_scroll: NotRequired[bool]
-    results_sort: NotRequired[str]  # Last sort chosen for movies, series and search.
-    search_filters: NotRequired[SearchFilters]
+    vod_filter: list[str]
+    series_filter: list[str]
+    guide_selected_cats: list[str] | None  # None: no saved selection, all channels.
+    virtual_scroll: bool
+    # Last sort chosen for movies, series and search; "" before any choice, when
+    # each page opens with its own (search by name, browsing by IMDb rating).
+    results_sort: str
+    search_filters: SearchFilters | None  # None until a search sets a bound.
 
 
 class SearchFilters(TypedDict):
@@ -140,12 +145,12 @@ class MemoryCache(TypedDict, total=False):
     vod_streams: list[ProviderRecord]
     series_categories: list[ProviderRecord]
     series: list[ProviderRecord]
-    epg_urls: list[tuple[str, int, str]]
     epg_error: str
     epg: MutablePlainTree
 
 
-def clamp_live_dvr_mins(value: int) -> int:
+def clamp_minutes(value: int) -> int:
+    """A minutes setting as saved: none below zero."""
     return max(value, 0)
 
 
@@ -272,7 +277,6 @@ def clear_all_caches() -> None:
         _cache.pop("vod_streams", None)
         _cache.pop("series_categories", None)
         _cache.pop("series", None)
-        _cache.pop("epg_urls", None)
         _cache.pop("epg_error", None)
         _info_cache.clear()
 
@@ -618,8 +622,8 @@ def bars_mode(value: str) -> BarsMode:
         mode: The choice, or "cut".
     """
     match value:
-        case "show" | "hide" as mode:
-            return mode
+        case "show":
+            return "show"
         case _:
             return "cut"
 
@@ -664,19 +668,21 @@ def load_server_settings() -> ServerSettings:
             "transcode_mode": "auto",
             "vod_transcode_cache_mins": 60,
             "transcode_dir": "",  # Empty = system temp dir.
-            "probe_live": True,
             "probe_movies": True,
             "probe_series": True,
             "sources": [],
             "user_agent_preset": "tivimate",
             "user_agent_custom": "",
-            "bars_live": "hide",
+            "bars_live": "cut",
             "bars_vod": "cut",
+            "max_resolution": "1080p",
             **raw,
+            # An empty quality from older settings forms is unset.
+            "quality": raw.get("quality") or "high",
             "transcode_hw": hw_accel(stored_hw)
             if isinstance(stored_hw, str)
             else _default_encoder(),
-            "live_dvr_mins": clamp_live_dvr_mins(live_dvr_mins),
+            "live_dvr_mins": clamp_minutes(live_dvr_mins),
         },
         ServerSettings,
     )
@@ -732,9 +738,16 @@ def load_user_settings(username: str) -> UserSettings:
             "watch_history": {},
             "favorites": {"series": {}, "movies": {}},
             "cc_lang": "",
+            "audio_lang": "",
             "cc_style": {},
             "cast_host": "",
             "sort_live_by_views": True,
+            "results_sort": "",
+            "vod_filter": [],
+            "series_filter": [],
+            "guide_selected_cats": None,
+            "virtual_scroll": True,
+            "search_filters": None,
             **read_json_object(USERS_DIR / username / "settings.json"),
         },
         UserSettings,
@@ -753,41 +766,46 @@ def save_user_settings(username: str, settings: UserSettings) -> None:
     write_json_object(USERS_DIR / username / "settings.json", settings, UserSettings)
 
 
-def live_stream_key(source_id: str, stream_id: str | int) -> str:
-    """Build the source-qualified key used for per-user live view counts."""
-    return f"{source_id or ''}:{stream_id}"
+def reorder_favorites(settings: UserSettings, kind: str, order: Sequence[str]) -> None:
+    """Put the ``kind`` favorites in ``order``; favorites it omits follow, in their order.
+
+    Args:
+        settings: User settings whose favorites are reordered in place.
+        kind: ``"movies"`` or ``"series"``.
+        order: Favorite ids, first first; ids that are not favorites are skipped.
+    """
+    entries = settings["favorites"].get(kind, {})
+    settings["favorites"][kind] = {**{i: entries[i] for i in order if i in entries}, **entries}
 
 
 def load_live_view_counts(username: str) -> dict[str, int]:
-    """Load source-qualified live view counts for a user."""
+    """Load a user's live view counts, by stream id."""
     initialize_paths()
     _validate_username(username)
     with _live_view_lock:
         return _load_live_view_counts(username)
 
 
-def record_live_view(username: str, source_id: str, stream_id: str | int) -> int:
+def record_live_view(username: str, stream_id: str) -> int:
     """Increment a user's view count for a live stream.
 
     Args:
         username: Account whose viewing history to update.
-        source_id: Provider identity.
-        stream_id: Provider-specific stream identity.
+        stream_id: The stream's id, which names its source.
 
     Returns:
         count: Updated view count.
     """
     initialize_paths()
     _validate_username(username)
-    key = live_stream_key(source_id, stream_id)
     with _live_view_lock:
         counts = _load_live_view_counts(username)
-        counts[key] = counts.get(key, 0) + 1
+        counts[stream_id] = counts.get(stream_id, 0) + 1
         atomic_write_json(
             USERS_DIR / username / "live_views.json",
             {"counts": counts},
         )
-        return counts[key]
+        return counts[stream_id]
 
 
 def retired_live_ids(source_id: str, stream_ids: Sequence[str]) -> dict[str, str]:
@@ -807,8 +825,9 @@ def adopt_stable_live_ids(source_id: str, stream_ids: Sequence[str]) -> None:
     """Move every user's view counts from an M3U source's positional ids.
 
     Positional ids (``<source>_<n>``) renumbered whenever the lineup changed; the
-    n-th id of the playlist as fetched now is the best mapping left. Stable ids never
-    take the positional form, so a second call finds nothing to move.
+    n-th id of the playlist as fetched now is the best mapping left. They were counted
+    as ``<source>:<source>_<n>``. Stable ids never take the positional form, so a
+    second call finds nothing to move.
 
     Args:
         source_id: M3U source whose channels were renamed.
@@ -817,8 +836,7 @@ def adopt_stable_live_ids(source_id: str, stream_ids: Sequence[str]) -> None:
     initialize_paths()
     positional = re.compile(rf"{re.escape(source_id)}:{re.escape(source_id)}_(\d+)")
     renames = {
-        live_stream_key(source_id, old): live_stream_key(source_id, new)
-        for old, new in retired_live_ids(source_id, stream_ids).items()
+        f"{source_id}:{old}": new for old, new in retired_live_ids(source_id, stream_ids).items()
     }
     with _live_view_lock:
         for path in USERS_DIR.glob("*/live_views.json"):

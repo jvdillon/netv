@@ -34,19 +34,28 @@ function element() {
         else classes.delete(name);
       },
     },
-    addEventListener: (name, fn) => {
+    // Honors the once and signal options, as a browser does.
+    addEventListener(name, fn, options = {}) {
+      if (options.signal?.aborted) return;
       const handlers = listeners.get(name) || [];
-      handlers.push(fn);
+      handlers.push({ fn, once: !!options.once });
       listeners.set(name, handlers);
+      options.signal?.addEventListener("abort", () =>
+        this.removeEventListener(name, fn),
+      );
     },
     removeEventListener: (name, fn) => {
       listeners.set(
         name,
-        (listeners.get(name) || []).filter((handler) => handler !== fn),
+        (listeners.get(name) || []).filter((handler) => handler.fn !== fn),
       );
     },
     async emit(name, value = {}) {
-      for (const handler of listeners.get(name) || []) await handler(value);
+      for (const handler of [...(listeners.get(name) || [])]) {
+        if (!(listeners.get(name) || []).includes(handler)) continue;
+        if (handler.once) this.removeEventListener(name, handler.fn);
+        await handler.fn(value);
+      }
     },
     setAttribute: (name, value) => attributes.set(name, String(value)),
     getAttribute: (name) => attributes.get(name),
@@ -65,6 +74,9 @@ function element() {
     children: [],
     closest(selector) {
       return this.parents.find((parent) => parent.matches === selector) || null;
+    },
+    contains(node) {
+      return node === this || !!node?.parents?.includes(this);
     },
     querySelectorAll() {
       return this.children;
@@ -111,9 +123,13 @@ async function player({
   levelEdge = 12,
   viewerIds = true,
   embeddedCaptions = false,
-  crop = null,
-  cropReady = null,
   resumePosition = 0,
+  // Loads app.js first, as base.html does, so its page-wide keys run too.
+  app = false,
+  ccStyle = {},
+  subtitles = [],
+  // What this browser's localStorage already holds for the player.
+  storedSettings = null,
 } = {}) {
   isVod = isVod || catchup;
   const elements = new Map();
@@ -151,7 +167,28 @@ async function player({
       video.paused = true;
     },
     load() {},
+    // A track the page adds stays in textTracks for the page's life, as in a browser.
+    addTextTrack(kind, label, language) {
+      const track = Object.assign(element(), { kind, label, language, mode: "hidden" });
+      track.cues = [];
+      track.addCue = (cue) => track.cues.push(cue);
+      track.removeCue = (cue) => track.cues.splice(track.cues.indexOf(cue), 1);
+      video.textTracks.push(track);
+      return track;
+    },
   });
+  // As a browser does, an empty src is a load that fails; removing src is not.
+  let src = "";
+  Object.defineProperty(video, "src", {
+    get: () => src,
+    set(value) {
+      src = value;
+      if (value === "") Promise.resolve().then(() => video.emit("error"));
+    },
+  });
+  video.removeAttribute = (name) => {
+    if (name === "src") src = "";
+  };
   const pickerCalls = [];
   if (airplay) video.webkitShowPlaybackTargetPicker = () => pickerCalls.push(video.src);
   const timers = new Map();
@@ -250,7 +287,8 @@ async function player({
     PLAYER_CONFIG: {
       streamRef: "ref-1",
       directUrl: "/direct/ref-1/live/stream.m3u8",
-      streamType: isVod ? "movie" : "live",
+      // An archive is a live channel's: player.html renders its stream type as live.
+      streamType: isVod && !catchup ? "movie" : "live",
       isVod,
       transcodeMode: auto ? "auto" : direct ? "never" : "always",
       liveDvrMins: isVod ? 0 : 60,
@@ -262,10 +300,9 @@ async function player({
       catchupDays,
       catchupStart,
       catchupSeek,
-      ccStyle: {},
+      ccStyle,
       captionsEnabled,
       ccLang,
-      sourceId: "provider",
       serverResumePosition: resumePosition,
       isHttps: false,
     },
@@ -326,9 +363,13 @@ async function player({
     getElementById,
     createElement: element,
     head: element(),
+    body: element(),
+    readyState: "complete",
+    querySelector: () => null,
     querySelectorAll: () => [],
     visibilityState: "visible",
   });
+  Object.defineProperty(document, "activeElement", { get: () => focused });
   const history = {
     length: 2,
     backs: 0,
@@ -347,6 +388,7 @@ async function player({
       }
     },
     URL,
+    FormData,
     Blob,
     AbortController,
     AbortSignal,
@@ -359,9 +401,15 @@ async function player({
       },
     },
     performance: { now: () => 1000 },
+    MutationObserver: class {
+      observe() {}
+    },
     // Frames run when a test calls them, as the browser would draw.
     requestAnimationFrame: (fn) => frames.push(fn),
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: {
+      getItem: () => storedSettings && JSON.stringify(storedSettings),
+      setItem() {},
+    },
     setTimeout: setTimer,
     clearTimeout: (id) => timers.delete(id),
     setInterval: setTimer,
@@ -380,7 +428,7 @@ async function player({
         data = {
           session_id: id,
           duration: isVod ? 3600 : 0,
-          subtitles: [],
+          subtitles,
           seek_offset: seekOffset,
           transcoded_duration: transcodedDuration,
           playlist: `/transcode/${id}/${isVod ? "stream" : "low"}.m3u8${
@@ -402,11 +450,6 @@ async function player({
         if (stopFailure) return { ok: false, status: 503 };
       } else if (url.startsWith("/transcode/progress/")) {
         data = { duration: transcodedDuration };
-      } else if (url.startsWith("/transcode/crop/")) {
-        // The answer is what the server knew when asked, however late it arrives.
-        const answer = crop;
-        if (cropReady) await cropReady;
-        data = { crop: answer };
       } else if (url.includes("/health")) {
         data = {
           playlist: `/transcode/session${sessionNumber}/low.m3u8${
@@ -442,7 +485,8 @@ async function player({
       return { ok: true, json: async () => data };
     },
   });
-  for (const script of ["live-playback.js", "cast.js", "player.js"]) {
+  const scripts = ["caption-style.js", "live-playback.js", "cast.js", "player.js"];
+  for (const script of app ? ["app.js", ...scripts] : scripts) {
     runInContext(
       readFileSync(join(__dirname, "../../netv/static/js", script), "utf8"),
       context,
@@ -472,12 +516,6 @@ async function player({
     },
     setTranscodedDuration: (value) => {
       transcodedDuration = value;
-    },
-    setCrop: (value) => {
-      crop = value;
-    },
-    setCropReady: (value) => {
-      cropReady = value;
     },
     setLiveEdge: (value) => {
       for (const engine of engines) engine.liveSyncPosition = value;
@@ -541,130 +579,6 @@ test("web live startup and health polls use one shared adaptive session", async 
   assert.deepEqual(p.errors, []);
 });
 
-const cropStyle = (video) =>
-  ["position", "left", "top", "width", "height", "maxWidth"].map(
-    (name) => video.style[name],
-  );
-const noCrop = ["", "", "", "", "", ""];
-
-// Runs the two-second polls (crop and progress), intervals that keep running.
-async function pollCrop(p) {
-  for (const [, timer] of [...p.timers].filter(([, timer]) => timer.ms === 2000)) {
-    await timer.fn();
-  }
-  await flush();
-}
-
-test("the player shows only the picture once the server finds black bars", async () => {
-  // A 2.37:1 picture in the middle three quarters of a 1280x720 frame.
-  const p = await player({
-    isVod: true,
-    crop: { left: 0, top: 0.125, width: 1, height: 0.75 },
-  });
-  assert.ok(p.calls.some((call) => call.url === "/transcode/crop/session1"));
-  // Fit to the 1000x1000 player, the picture is 1000x421.875, centered; the bars
-  // overflow above and below it.
-  assert.deepEqual(cropStyle(p.video), [
-    "absolute",
-    "0px",
-    "218.75px",
-    "1000px",
-    "562.5px",
-    "none",
-  ]);
-  // Not enough samples yet leaves the picture as it is.
-  p.setCrop(null);
-  await pollCrop(p);
-  assert.equal(p.video.style.width, "1000px");
-  // A frame that is all picture restores the plain video.
-  p.setCrop({ left: 0, top: 0, width: 1, height: 1 });
-  await pollCrop(p);
-  assert.deepEqual(cropStyle(p.video), noCrop);
-  assert.deepEqual(p.errors, []);
-});
-
-test("a pillarboxed picture overflows the player sideways, centered", async () => {
-  // A 4:3 picture in the middle of a 1280x720 frame, in a 1000x1000 player.
-  const p = await player({
-    isVod: true,
-    crop: { left: 0.125, top: 0, width: 0.75, height: 1 },
-  });
-  // The picture fills the width at 1000x750; the frame, 1333 wide, overflows the player.
-  // The page's base styles cap a video at the player's width unless lifted.
-  assert.deepEqual(cropStyle(p.video), [
-    "absolute",
-    "-166.66666666666666px",
-    "125px",
-    "1333.3333333333333px",
-    "750px",
-    "none",
-  ]);
-  assert.deepEqual(p.errors, []);
-});
-
-test("the viewer can show a session's black bars, and hide them again", async () => {
-  const p = await player({ crop: { left: 0, top: 0.125, width: 1, height: 0.75 } });
-  const item = p.elements.get("menu-bars");
-  const check = p.elements.get("bars-check");
-  // Offered once the server found bars, and checked while they are hidden.
-  assert.equal(item.classList.contains("hidden"), false);
-  assert.equal(check.textContent, "✓");
-  const cropped = cropStyle(p.video);
-  await item.emit("click");
-  assert.deepEqual(cropStyle(p.video), noCrop);
-  assert.equal(check.textContent, "");
-  // Later reports keep the whole frame for the rest of the session, restarts included.
-  await pollCrop(p);
-  assert.deepEqual(cropStyle(p.video), noCrop);
-  await p.elements.get("menu-restart").emit("click");
-  await flush();
-  assert.deepEqual(cropStyle(p.video), noCrop);
-  await item.emit("click");
-  assert.deepEqual(cropStyle(p.video), cropped);
-  assert.equal(check.textContent, "✓");
-  assert.deepEqual(p.errors, []);
-});
-
-test("a frame without bars offers nothing to hide", async () => {
-  const p = await player({ crop: { left: 0, top: 0, width: 1, height: 1 } });
-  assert.equal(p.elements.get("menu-bars").classList.contains("hidden"), true);
-  assert.deepEqual(p.errors, []);
-});
-
-test("a crop answer arriving after its session ended is dropped", async () => {
-  let release;
-  const gate = new Promise((resolve) => {
-    release = resolve;
-  });
-  const p = await player({
-    crop: { left: 0.125, top: 0, width: 0.75, height: 1 },
-    cropReady: gate,
-  });
-  p.setCropReady(null);
-  p.setCrop(null);
-  await p.elements.get("menu-restart").emit("click");
-  await flush();
-  release();
-  await flush();
-  assert.deepEqual(cropStyle(p.video), noCrop);
-  assert.deepEqual(p.errors, []);
-});
-
-test("a restarted session's bars come from the new session", async () => {
-  const p = await player({ crop: { left: 0.125, top: 0, width: 0.75, height: 1 } });
-  assert.equal(p.video.style.position, "absolute");
-  p.setCrop(null);
-  await p.elements.get("menu-restart").emit("click");
-  await flush();
-  // The old session's crop goes with it; the new one has reported nothing yet.
-  assert.deepEqual(
-    p.calls.filter((call) => call.url.startsWith("/transcode/crop/")).map((c) => c.url),
-    ["/transcode/crop/session1", "/transcode/crop/session2"],
-  );
-  assert.deepEqual(cropStyle(p.video), noCrop);
-  assert.deepEqual(p.errors, []);
-});
-
 // A broadcast's CEA-608 channels as hls.js names them: CC1 English, CC3 unlabeled.
 const broadcastCaptions = () => [
   { kind: "captions", label: "Unknown CC", language: "", mode: "showing" },
@@ -688,6 +602,51 @@ test("a chosen caption language wins over the browser language", async () => {
     language: "es-MX",
   });
   p.video.textTracks.push(...broadcastCaptions());
+  await p.video.textTracks.emit("change");
+  assert.deepEqual(captionModes(p.video), ["hidden", "showing"]);
+});
+
+test("captions draw their background at the chosen opacity, 0 included", async () => {
+  const background = async (ccStyle) =>
+    (await player({ ccStyle })).elements
+      .get("cc-style")
+      .textContent.match(/#caption-box[^}]*background-color: ([^;]*);/)[1];
+  // The same defaults and colors as the settings preview (settings.test.cjs).
+  assert.equal(await background({}), "rgba(0,0,0,0.75)");
+  assert.equal(await background({ cc_bg_opacity: 0 }), "rgba(0,0,0,0)");
+  assert.equal(await background({ cc_bg_opacity: "0" }), "rgba(0,0,0,0)");
+  assert.equal(
+    await background({ cc_bg: "#333333", cc_bg_opacity: "0.25" }),
+    "rgba(51,51,51,0.25)",
+  );
+});
+
+test("the account's captions setting wins over an old CC press in this browser", async () => {
+  const p = await player({
+    captionsEnabled: true,
+    storedSettings: { ccEnabled: false },
+  });
+  assert.equal(p.elements.get("toggle-cc").classList.contains("active"), true);
+});
+
+test("the CC button saves captions on or off to the account", async () => {
+  const p = await player({ captionsEnabled: false });
+  const cc = p.elements.get("toggle-cc");
+  for (const enabled of ["on", null]) {
+    await cc.emit("click", { stopPropagation() {} });
+    await flush();
+    const save = p.calls.filter((call) => call.url === "/settings/captions").at(-1);
+    assert.equal(save?.options.method, "POST");
+    assert.equal(save.options.body.get("enabled"), enabled);
+  }
+});
+
+test("a chosen caption channel picks that channel", async () => {
+  const p = await player({ captionsEnabled: true, ccLang: "cc3" });
+  p.video.textTracks.push(
+    { kind: "captions", label: "CC1", language: "en", mode: "showing" },
+    { kind: "captions", label: "CC3", language: "es", mode: "showing" },
+  );
   await p.video.textTracks.emit("change");
   assert.deepEqual(captionModes(p.video), ["hidden", "showing"]);
 });
@@ -884,6 +843,50 @@ test("nearby VOD casting sends the HLS-relative position and buffered stream typ
   assert.equal(p.browserLoads[0].currentTime, 25);
 });
 
+test("casting a movie played directly starts its transcode where it is", async () => {
+  // The server starts the transcode at the position asked (seek_offset 600).
+  const p = await player({
+    browserCast: true,
+    direct: true,
+    isVod: true,
+    seekOffset: 600,
+  });
+  p.video.currentTime = 600;
+  await p.elements.get("cast-browser").emit("click");
+  await flush();
+  const start = p.calls.find((call) => call.url.startsWith("/transcode/start?"));
+  assert.equal(
+    new URL(start.url, "http://netv.test").searchParams.get("position"),
+    "600",
+  );
+  assert.deepEqual(
+    p.calls.filter((call) => call.url.startsWith("/transcode/seek/")),
+    [],
+  );
+  assert.equal(p.browserLoads[0].currentTime, 0);
+});
+
+test("casting an archive played directly keeps the page and its place", async () => {
+  const start = Math.floor(Date.now() / 1000) - 7200;
+  const p = await player({
+    browserCast: true,
+    direct: true,
+    catchup: true,
+    programStart: start,
+    programEnd: start + 3600,
+  });
+  const page = p.window.location.href;
+  p.video.currentTime = 300;
+  await p.elements.get("cast-browser").emit("click");
+  await flush();
+  assert.equal(p.window.location.href, page);
+  assert.equal(p.browserLoads[0].currentTime, 300);
+  assert.equal(
+    p.calls.some((call) => call.options.method === "DELETE"),
+    false,
+  );
+});
+
 test("nearby casting prepares HLS when starting from direct playback", async () => {
   const p = await player({ browserCast: true, direct: true });
   await p.elements.get("cast-browser").emit("click");
@@ -1004,6 +1007,53 @@ test("movie handoff sends the HLS-relative position rather than adding the seek 
   assert.deepEqual(p.beacons, []);
 });
 
+test("restarting in picture-in-picture replaces the session, not adds one", async () => {
+  const p = await player();
+  p.document.pictureInPictureElement = p.video;
+  await p.elements.get("menu-restart").emit("click");
+  await flush();
+  assert.equal(p.engines[0].destroyed, true);
+  assert.ok(
+    p.calls.some(
+      (call) => call.url === "/transcode/session1?force=true&viewer=viewer1",
+    ),
+  );
+  assert.equal(p.engines.length, 2);
+});
+
+test("casting to a nearby Chromecast stops this page's polls", async () => {
+  const p = await player({ browserCast: true });
+  assert.notDeepEqual(
+    [...p.timers.values()].filter((timer) => timer.ms === 2000),
+    [],
+  );
+  await p.elements.get("cast-browser").emit("click");
+  await flush();
+  // The receiver plays the session on; the page no longer polls it.
+  assert.deepEqual(
+    [...p.timers.values()].filter((timer) => timer.ms === 2000),
+    [],
+  );
+});
+
+test("a movie's subtitle tracks end with its transcode", async () => {
+  const p = await player({
+    isVod: true,
+    captionsEnabled: true,
+    subtitles: [{ url: "/transcode/session1/sub0.vtt", label: "English", lang: "en" }],
+  });
+  const [track] = p.video.textTracks;
+  assert.equal(track.mode, "showing");
+  // Back to direct playback: the transcode's subtitles go with it.
+  await p.elements.get("menu-transcode").emit("click");
+  await flush();
+  assert.equal(track.mode, "disabled");
+  assert.equal(p.elements.get("toggle-cc").classList.contains("active"), true);
+  // Nor does the CC Track item bring them back.
+  await p.elements.get("menu-cc-tracks").emit("click");
+  assert.equal(track.mode, "disabled");
+});
+
 test("web restart stops the live session before starting a replacement", async () => {
   const p = await player();
   await p.elements.get("menu-restart").emit("click");
@@ -1051,6 +1101,33 @@ test("native HLS stays on low while maintaining the shared live session", async 
     true,
   );
   assert.deepEqual(p.errors, []);
+});
+
+test("switching a loaded native live stream to transcoding is no outage", async () => {
+  const p = await player({ native: true, direct: true });
+  await p.video.emit("loadedmetadata");
+  await p.elements.get("menu-transcode").emit("click");
+  await flush();
+  assert.equal(transcodeStarts(p), 1);
+  assert.deepEqual(p.errors, []);
+});
+
+test("a native load answers its own error once, not its predecessor's too", async () => {
+  const p = await player({ native: true, direct: true });
+  await p.video.emit("loadedmetadata");
+  await p.window.emit("pagehide");
+  await p.window.emit("pageshow", { persisted: true });
+  await p.video.emit("error");
+  assert.equal(p.errors.length, 1);
+});
+
+test("restarting a loaded native movie shows no error", async () => {
+  const p = await player({ native: true, isVod: true });
+  await p.video.emit("loadedmetadata");
+  await p.elements.get("menu-restart").emit("click");
+  await flush();
+  assert.equal(transcodeStarts(p), 2);
+  assert.equal(isHidden(p, "error"), true);
 });
 
 test("native HLS recognizes a recovered fast-start session", async () => {
@@ -1375,12 +1452,13 @@ test("closing archive playback force-releases its upstream slot", async () => {
 });
 
 test("the settings menu opens and is walked by keyboard without touching the volume", async () => {
-  const p = await player({ isVod: true });
+  const p = await player({ isVod: true, app: true });
   const menu = p.elements.get("settings-menu");
+  const container = p.document.getElementById("player-container");
   const items = ["menu-transcode", "menu-restart", "menu-cc-tracks"].map((id) => {
     const item = p.document.getElementById(id);
     item.classList.remove("hidden");
-    item.parents = [Object.assign(menu, { matches: "#settings-menu" })];
+    item.parents = [Object.assign(menu, { matches: "#settings-menu" }), container];
     return item;
   });
   menu.children = items;
@@ -1405,6 +1483,37 @@ test("the settings menu opens and is walked by keyboard without touching the vol
   assert.ok(!menu.classList.contains("open"));
   assert.equal(focused, p.document.getElementById("settings-btn"));
   assert.equal(p.window.location.href, "http://netv.test/play/live/1");
+});
+
+test("Enter or Space on a settings item picks it once beside the page's keys", async () => {
+  const p = await player({ app: true });
+  const menu = Object.assign(p.elements.get("settings-menu"), {
+    matches: "#settings-menu",
+  });
+  const item = p.elements.get("menu-jump");
+  item.parents = [menu, p.document.getElementById("player-container")];
+  const jump = p.elements.get("seek-container");
+  jump.classList.add("hidden");
+  const key = (k) => {
+    item.focus();
+    const event = {
+      key: k,
+      target: item,
+      altKey: false,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+    };
+    return p.document.emit("keydown", event);
+  };
+  await key("Enter");
+  assert.equal(item.clicks, 1);
+  assert.equal(jump.classList.contains("hidden"), false);
+  await key(" ");
+  assert.equal(item.clicks, 2);
+  assert.equal(jump.classList.contains("hidden"), true);
+  assert.deepEqual(p.errors, []);
 });
 
 test("Escape returns to the netv page it came from, else the guide", async () => {
@@ -1487,6 +1596,53 @@ test("an archive opens at its own start, not a saved position", async () => {
     new URL(start.url, "http://netv.test").searchParams.get("position"),
     null,
   );
+});
+
+test("an archive starts as the live channel it is", async () => {
+  const p = await player({ catchup: true });
+  const start = p.calls.find((call) => call.url.startsWith("/transcode/start?"));
+  const query = new URL(start.url, "http://netv.test").searchParams;
+  assert.equal(query.get("content_type"), "live");
+  assert.equal(query.get("min_segments"), "1");
+});
+
+const pressKey = (p, key) =>
+  p.document.emit("keydown", {
+    key,
+    target: p.video,
+    preventDefault() {},
+    altKey: false,
+  });
+
+test("a movie played directly jumps to a typed time", async () => {
+  const p = await player({ isVod: true, direct: true });
+  const input = p.elements.get("seek-input");
+  input.value = "30:00";
+  await input.emit("keydown", { key: "Enter", preventDefault() {} });
+  assert.equal(p.video.currentTime, 1800);
+  assert.deepEqual(p.errors, []);
+});
+
+test("skipping back from a transcode's start seeks the server before it", async () => {
+  const p = await player({
+    isVod: true,
+    resumePosition: 600,
+    seekOffset: 600,
+    transcodedDuration: 1200,
+  });
+  await pressKey(p, "ArrowLeft");
+  assert.equal(p.video.currentTime >= 0, true);
+  assert.ok(p.calls.some((call) => call.url === "/transcode/seek/session1?time=590"));
+  assert.deepEqual(p.errors, []);
+});
+
+test("skipping stays within a movie", async () => {
+  const p = await player({ isVod: true, direct: true });
+  await pressKey(p, "ArrowLeft");
+  assert.equal(p.video.currentTime, 0);
+  p.video.currentTime = 3595;
+  await pressKey(p, "ArrowRight");
+  assert.equal(p.video.currentTime, 3600);
 });
 
 test("cancelling a scrub restores the displayed position without seeking", async () => {
@@ -1649,6 +1805,29 @@ test("auto mode falls back to transcoding when direct playback fails mid-stream"
   assert.equal(isHidden(p, "error"), true);
 });
 
+test("auto mode back from the back-forward cache still falls back", async () => {
+  const p = await player({ auto: true, noManifest: true });
+  await p.window.emit("pagehide");
+  await p.window.emit("pageshow", { persisted: true });
+  lose(p.engines.at(-1));
+  await flush();
+  assert.equal(transcodeStarts(p), 1);
+});
+
+test("auto mode turning transcoding off plays directly with its fallback", async () => {
+  const p = await player({ auto: true, noManifest: true });
+  lose(p.engines[0]);
+  await flush();
+  assert.equal(transcodeStarts(p), 1);
+  await p.elements.get("menu-transcode").emit("click");
+  await flush();
+  const direct = p.engines.at(-1);
+  assert.deepEqual(direct.sources, ["/direct/ref-1/live/stream.m3u8"]);
+  lose(direct);
+  await flush();
+  assert.equal(transcodeStarts(p), 2);
+});
+
 test("a refused live source shows the error without retrying", async () => {
   const p = await player({ direct: true, noManifest: true });
   const timers = p.timers.size;
@@ -1668,6 +1847,38 @@ test("VOD network errors retry in place with backoff", async () => {
   assert.equal(p.engines[0].destroyed, undefined);
   await p.fireTimer(2000);
   assert.equal(p.engines[0].loads, 1);
+  assert.equal(isHidden(p, "error"), true);
+});
+
+const seeks = (p) => p.calls.filter((call) => call.url.startsWith("/transcode/seek/"));
+
+test("after a seek, network errors a movie recovers from are retried, not restarts", async () => {
+  const p = await player({ isVod: true, transcodedDuration: 100 });
+  const slider = p.elements.get("progress-seek");
+  slider.value = "75";
+  await slider.emit("input");
+  await slider.emit("change");
+  assert.equal(seeks(p).length, 1);
+  const hls = p.engines.at(-1);
+  // Transient errors over a whole movie, each followed by playback going on.
+  for (let i = 0; i < 4; i++) {
+    lose(hls);
+    hls.emit("fragment");
+  }
+  assert.equal(seeks(p).length, 1);
+  assert.equal(isHidden(p, "error"), true);
+});
+
+test("a native movie transcode that stops mid-play restarts where it was", async () => {
+  const p = await player({ native: true, isVod: true });
+  await p.video.emit("loadedmetadata");
+  p.video.currentTime = 42;
+  await p.video.emit("error");
+  await flush();
+  assert.deepEqual(
+    seeks(p).map((call) => call.url),
+    ["/transcode/seek/session1?time=42"],
+  );
   assert.equal(isHidden(p, "error"), true);
 });
 

@@ -41,14 +41,14 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from netv import auth, cache, proxy
+from netv import auth, cache, migrate, proxy
 from netv.cache import ServerSettings
 from netv.ffmpeg import commands, transcode
 from netv.gateway_catalog import CatalogSnapshot, GatewayCatalog, GatewayStream
 from netv.gateway_epg import EpgUnavailableError, build_filtered_xmltv
 from netv.m3u import get_xtream_client_by_source
 from netv.util import configure_logging, safe_urlopen
-from netv.xtream import credentials_path
+from netv.xtream import credentials_path, split_id
 
 
 if TYPE_CHECKING:
@@ -63,35 +63,12 @@ log = logging.getLogger(__name__)
 catalog = GatewayCatalog()
 
 
-def _upscale_engine_dir() -> Path:
-    # The FFmpeg/TensorRT build writes engines to this vendor location, not Netv state.
-    return Path(os.environ.get("SR_ENGINE_DIR", "~/ffmpeg_build/models")).expanduser()
-
-
-def _available_upscale_models(model_name: str = "2x-nomosuni-compact") -> list[str]:
-    engine_dir = _upscale_engine_dir()
-    if not engine_dir.exists():
-        return []
-    pattern = f"{model_name}_*p_fp16.engine"
-    return [model_name] if next(engine_dir.glob(pattern), None) else []
-
-
-def _upscale_settings(model_name: str = "2x-nomosuni-compact") -> ServerSettings:
+def _upscale_settings() -> ServerSettings:
     settings = cache.load_server_settings()
-    configured_model = model_name if settings.get("sr_model", "").strip() else ""
-    if configured_model and not _available_upscale_models(model_name):
+    configured_model = commands.SR_MODEL if settings.get("sr_model", "").strip() else ""
+    if configured_model and not commands.installed_sr_models():
         raise RuntimeError(f"Configured AI Upscale model {configured_model!r} is not installed")
-    max_resolution = settings.get("max_resolution", "1080p")
-    quality = settings.get("quality") or "high"
-    if quality not in ("high", "medium", "low"):
-        raise RuntimeError("Configured quality must be one of: high, medium, low")
-    return {
-        **settings,
-        "transcode_hw": settings["transcode_hw"],
-        "max_resolution": max_resolution,
-        "quality": quality,
-        "sr_model": configured_model,
-    }
+    return {**settings, "sr_model": configured_model}
 
 
 async def _cleanup_upscale_sessions(
@@ -108,9 +85,10 @@ async def _cleanup_upscale_sessions(
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     del app
     cache.initialize()
+    migrate.run()
     commands.init(
         _upscale_settings,
-        sr_engine_dir=str(_upscale_engine_dir()),
+        sr_engine_dir=str(commands.sr_engine_dir()),
     )
     transcode.cleanup_and_recover_sessions()
     settings = _upscale_settings()
@@ -118,7 +96,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         log.info(
             "Native upscaling enabled: model=%s target=%s hw=%s",
             settings.get("sr_model", ""),
-            settings.get("max_resolution", ""),
+            settings["max_resolution"],
             settings["transcode_hw"],
         )
     else:
@@ -142,29 +120,18 @@ app = FastAPI(
 
 
 class GatewayAuthenticator:
-    """Rate-limit login failures and cache successful password checks briefly."""
+    """Rate-limit login failures, as the web login does, and cache successes briefly."""
 
     def __init__(
         self,
         *,
         auth_cache_seconds: float = 30,
-        login_window_seconds: float = 300,
-        max_login_failures: int = 10,
-        max_account_failures: int = 20,
         max_auth_cache_entries: int = 1024,
-        max_failure_clients: int = 1024,
     ) -> None:
         self.auth_cache_seconds = auth_cache_seconds
-        self.login_window_seconds = login_window_seconds
-        self.max_login_failures = max_login_failures
-        self.max_account_failures = max_account_failures
         self.max_auth_cache_entries = max_auth_cache_entries
-        self.max_failure_clients = max_failure_clients
+        self.guard = auth.LoginGuard()
         self._lock = threading.Lock()
-        self._failures: dict[str, list[float]] = {}
-        # Failures from away per account: guesses spread over many addresses still
-        # add up, yet no one locks out every account or its owner at home.
-        self._account_failures: dict[str, list[float]] = {}
         self._success_cache: dict[str, float] = {}
 
     @classmethod
@@ -172,9 +139,9 @@ class GatewayAuthenticator:
         return hashlib.sha256(f"{username}\0{password}".encode()).hexdigest()
 
     async def verify(self, request: Request, username: str, password: str) -> bool:
-        client_ip = request.client.host if request.client else "unknown"
+        address = auth.client_address(request)
         # Before the cache: a password accepted at home is no key from away.
-        allowed = await asyncio.to_thread(auth.allowed_from, username, client_ip)
+        allowed = await asyncio.to_thread(auth.allowed_from, username, address)
         fingerprint = self._fingerprint(username, password)
         now = time.monotonic()
         with self._lock:
@@ -183,23 +150,16 @@ class GatewayAuthenticator:
                 return True
             if expires_at <= now:
                 self._success_cache.pop(fingerprint, None)
-
-            cutoff = now - self.login_window_seconds
-            self._failures = _recent(self._failures, cutoff)
-            self._account_failures = _recent(self._account_failures, cutoff)
-            away = not auth.is_home_address(client_ip)
-            if len(self._failures.get(client_ip, [])) >= self.max_login_failures or (
-                away and len(self._account_failures.get(username, [])) >= self.max_account_failures
-            ):
-                raise HTTPException(429, "Too many login attempts, try again later")
+        if self.guard.blocked(address, username):
+            raise HTTPException(429, "Too many login attempts, try again later")
 
         # Checked even from away, and refused like a wrong password, so neither the
         # answer nor its timing tells a LAN-only account's right password apart.
         valid = await asyncio.to_thread(auth.verify_password, username, password) and allowed
+        self.guard.record(address, username, valid=valid)
         now = time.monotonic()
         with self._lock:
             if valid:
-                self._failures.pop(client_ip, None)
                 if len(self._success_cache) >= self.max_auth_cache_entries:
                     self._success_cache = {
                         key: expiry for key, expiry in self._success_cache.items() if expiry > now
@@ -211,27 +171,7 @@ class GatewayAuthenticator:
                         )[0]
                         del self._success_cache[oldest]
                 self._success_cache[fingerprint] = now + self.auth_cache_seconds
-            else:
-                _note_failure(self._failures, client_ip, now, self.max_failure_clients)
-                if away:
-                    _note_failure(self._account_failures, username, now, self.max_failure_clients)
         return valid
-
-
-def _recent(failures: dict[str, list[float]], cutoff: float) -> dict[str, list[float]]:
-    """``failures`` without the times at or before ``cutoff``, or keys left with none."""
-    return {
-        key: [timestamp for timestamp in timestamps if timestamp > cutoff]
-        for key, timestamps in failures.items()
-        if any(timestamp > cutoff for timestamp in timestamps)
-    }
-
-
-def _note_failure(failures: dict[str, list[float]], key: str, now: float, max_keys: int) -> None:
-    """Record a failure for ``key``, dropping the stalest key to stay within ``max_keys``."""
-    if key not in failures and len(failures) >= max_keys:
-        del failures[min(failures, key=lambda k: failures[k][-1])]
-    failures.setdefault(key, []).append(now)
 
 
 authenticator = GatewayAuthenticator()
@@ -251,10 +191,10 @@ async def capabilities() -> dict[str, Any]:
     upscale = bool(selected_model)
     return {
         "upscale": upscale,
-        "models": _available_upscale_models(),
+        "models": commands.installed_sr_models(),
         "selected_model": selected_model,
-        "max_resolution": settings.get("max_resolution", ""),
-        "quality": settings.get("quality", ""),
+        "max_resolution": settings["max_resolution"],
+        "quality": settings["quality"],
         "output_format": "hls" if upscale else "mpegts",
     }
 
@@ -311,7 +251,7 @@ async def player_api(
         try:
             return await asyncio.to_thread(
                 client.get_short_epg,
-                int(stream.upstream_id),
+                int(split_id(stream.stream_id)[1]),
                 max(1, min(limit, 100)),
             )
         except (OSError, TypeError, ValueError) as exc:
@@ -386,8 +326,7 @@ async def live_stream(request: Request, stream_path: str) -> Response:
     await asyncio.to_thread(
         cache.record_live_view,
         username,
-        stream.source_id,
-        stream.upstream_id,
+        stream.stream_id,
     )
     if _upscale_enabled():
         settings = cache.load_server_settings()
@@ -568,33 +507,30 @@ def _server_info(request: Request, username: str, password: str) -> dict[str, An
     }
 
 
-def _hidden_sources(username: str) -> set[str]:
-    return cache.hidden_source_ids(username, auth.is_admin(username))
-
-
 def _allowed_category_ids(username: str, snapshot: CatalogSnapshot) -> set[str]:
-    unavailable = set(auth.get_user_limits(username).get("unavailable_groups", []))
-    category_restricted = any(value.startswith("cat:") for value in unavailable)
-    hidden = _hidden_sources(username)
-    visible = (
-        {
-            c
-            for stream in _visible_streams(username, snapshot)
-            for c in stream.public["category_ids"]
-        }
-        if hidden
-        else None
-    )
-    allowed: set[str] = set()
-    for category in snapshot.categories:
-        public_id = str(category["category_id"])
-        access_id = snapshot.category_access_ids.get(public_id)
-        if access_id is None:
-            if not category_restricted:
-                allowed.add(public_id)
-        elif f"cat:{access_id}" not in unavailable:
-            allowed.add(public_id)
-    return allowed if visible is None else allowed & visible
+    unavailable = auth.unavailable_groups(username)
+    allowed = {
+        public_id
+        for category in snapshot.categories
+        if auth.live_allowed(
+            "",
+            [access_id]
+            if (
+                access_id := snapshot.category_access_ids.get(
+                    public_id := str(category["category_id"]),
+                    "",
+                )
+            )
+            else [],
+            unavailable,
+        )
+    }
+    if not any(group.startswith("source:") for group in unavailable):
+        return allowed
+    # Merged categories carry no source; a blocked source's go with its last visible channel.
+    return allowed & {
+        c for stream in _visible_streams(username, snapshot) for c in stream.public["category_ids"]
+    }
 
 
 def _visible_streams(
@@ -602,22 +538,16 @@ def _visible_streams(
     snapshot: CatalogSnapshot,
     category_id: str | None = None,
 ) -> list[GatewayStream]:
-    unavailable = set(auth.get_user_limits(username).get("unavailable_groups", []))
-    category_restricted = any(value.startswith("cat:") for value in unavailable)
-    hidden = _hidden_sources(username)
+    unavailable = auth.unavailable_groups(username)
     streams = [
         stream
         for stream in snapshot.streams
-        if (
-            stream.source_id not in hidden
-            and (stream.access_group_ids or not category_restricted)
-            and not any(f"cat:{category}" in unavailable for category in stream.access_group_ids)
-        )
+        if auth.live_allowed(stream.source_id, stream.access_group_ids, unavailable)
     ]
     if category_id is not None:
         streams = [stream for stream in streams if category_id in stream.public["category_ids"]]
     settings = cache.load_user_settings(username)
-    if settings.get("sort_live_by_views", True):
+    if settings["sort_live_by_views"]:
         view_counts = cache.load_live_view_counts(username)
         if view_counts:
             if category_id is None:
@@ -628,21 +558,11 @@ def _visible_streams(
                 streams.sort(
                     key=lambda stream: (
                         category_order[str(stream.public.get("category_id", ""))],
-                        -view_counts.get(
-                            cache.live_stream_key(stream.source_id, stream.upstream_id),
-                            0,
-                        ),
+                        -view_counts.get(stream.stream_id, 0),
                     ),
                 )
             else:
-                streams.sort(
-                    key=lambda stream: (
-                        -view_counts.get(
-                            cache.live_stream_key(stream.source_id, stream.upstream_id),
-                            0,
-                        )
-                    ),
-                )
+                streams.sort(key=lambda stream: -view_counts.get(stream.stream_id, 0))
     return streams
 
 
@@ -662,7 +582,7 @@ def _resolve_upstream(stream: GatewayStream, extension: str) -> str:
     client = get_xtream_client_by_source(stream.source_id)
     if client is None:
         raise HTTPException(404, "Source is no longer configured")
-    return client.build_stream_url("live", int(stream.upstream_id), extension)
+    return client.build_stream_url("live", int(split_id(stream.stream_id)[1]), extension)
 
 
 async def _proxy_url(url: str, source_id: str) -> StreamingResponse:

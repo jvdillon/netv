@@ -96,7 +96,7 @@ def gateway_client(
         local_id=41,
         source_id="src_1",
         source_type="xtream",
-        upstream_id="987",
+        stream_id="src_1:987",
         direct_url="",
         access_group_ids=("src_1_news",),
         public=public,
@@ -192,7 +192,7 @@ def test_successful_authentication_is_cached(gateway_client: GatewayClient):
 def test_failed_authentication_is_rate_limited(gateway_client: GatewayClient):
     client, _ = gateway_client
     params = {"username": "player", "password": "wrong"}
-    gateway.authenticator.max_login_failures = 2
+    gateway.authenticator.guard = auth.LoginGuard(max_client_failures=2)
 
     for _ in range(2):
         assert client.get("/player_api.php", params=params).status_code == 200
@@ -204,7 +204,7 @@ def test_success_cache_is_checked_before_client_rate_limit(gateway_client: Gatew
     client, _ = gateway_client
     valid = {"username": "player", "password": "local-pass"}
     assert client.get("/player_api.php", params=valid).status_code == 200
-    gateway.authenticator.max_login_failures = 1
+    gateway.authenticator.guard = auth.LoginGuard(max_client_failures=1)
     assert (
         client.get(
             "/player_api.php",
@@ -251,7 +251,7 @@ def test_player_api_orders_most_viewed_streams_within_category(gateway_client: G
         local_id=42,
         source_id="src_1",
         source_type="xtream",
-        upstream_id="654",
+        stream_id="src_1:654",
         direct_url="",
         access_group_ids=("src_1_news",),
         public={
@@ -263,7 +263,7 @@ def test_player_api_orders_most_viewed_streams_within_category(gateway_client: G
     )
     snapshot.streams.append(second)
     snapshot.streams_by_id[42] = second
-    cache.record_live_view("player", "src_1", "654")
+    cache.record_live_view("player", "src_1:654")
 
     response = client.get(
         "/player_api.php",
@@ -312,7 +312,6 @@ def test_upscale_setting_controls_gateway_mode(engines: Path):
     _set_upscale(sr_model="", max_resolution="4k")
 
     assert gateway._upscale_enabled() is False
-    assert gateway._available_upscale_models() == [MODEL]
 
     _set_upscale(sr_model="retired-model", max_resolution="4k")
 
@@ -425,7 +424,7 @@ def test_user_category_restrictions_apply_to_gateway(gateway_client: GatewayClie
 def test_source_assignment_applies_to_gateway(gateway_client: GatewayClient):
     client, _ = gateway_client
     auth.create_user("guest", "guest-pass")
-    _set_sources({"id": "src_1", "name": "A", "type": "xtream", "url": "http://a", "users": []})
+    _set_sources({**_source(), "users": []})
 
     def api(username: str, password: str, action: str) -> list[dict[str, MutablePlainTree]]:
         params = {"username": username, "password": password, "action": action}
@@ -437,14 +436,14 @@ def test_source_assignment_applies_to_gateway(gateway_client: GatewayClient):
     assert len(api("player", "local-pass", "get_live_categories")) == 1
 
 
-def test_uncategorized_streams_hidden_for_restricted_user(gateway_client: GatewayClient):
+def test_uncategorized_streams_shown_as_the_web_shows_them(gateway_client: GatewayClient):
     _, snapshot = gateway_client
     stream = snapshot.streams[0]
     uncategorized = GatewayStream(
         local_id=stream.local_id,
         source_id=stream.source_id,
         source_type=stream.source_type,
-        upstream_id=stream.upstream_id,
+        stream_id=stream.stream_id,
         direct_url=stream.direct_url,
         access_group_ids=(),
         public={**stream.public, "category_id": "99", "category_ids": ["99"]},
@@ -457,10 +456,15 @@ def test_uncategorized_streams_hidden_for_restricted_user(gateway_client: Gatewa
     )
     assert gateway._allowed_category_ids("player", restricted_snapshot) == {"99"}
     assert gateway._visible_streams("player", restricted_snapshot) == [uncategorized]
+    # Blocking another category blocks only it, in the gateway as in the browser.
     assert auth.set_user_limits("player", unavailable_groups=["cat:some-other-category"])
-
-    assert gateway._allowed_category_ids("player", restricted_snapshot) == set()
+    assert gateway._allowed_category_ids("player", restricted_snapshot) == {"99"}
+    assert gateway._visible_streams("player", restricted_snapshot) == [uncategorized]
+    # A blocked source takes its uncategorized streams with it, as in the browser.
+    blocked = [f"source:{uncategorized.source_id}"]
+    assert auth.set_user_limits("player", unavailable_groups=blocked)
     assert gateway._visible_streams("player", restricted_snapshot) == []
+    assert gateway._allowed_category_ids("player", restricted_snapshot) == set()
 
 
 def test_live_stream_proxies_resolved_upstream(
@@ -559,7 +563,7 @@ def _set_upscale(
     *,
     sr_model: str,
     max_resolution: cache.MaxResolution = "1080p",
-    quality: str = "high",
+    quality: cache.Quality = "high",
 ) -> None:
     settings = cache.load_server_settings()
     settings["sr_model"] = sr_model
@@ -613,6 +617,7 @@ def _serve_catalog(
     """Serve ``snapshot`` from a real catalog, as if it had just been loaded."""
     catalog = GatewayCatalog(registry=StreamIdRegistry(tmp_path / "ids.json"))
     catalog._snapshot = snapshot
+    catalog._fetched_with = catalog.fetched_with(cache.get_sources())
     catalog._loaded_at = time.monotonic()
     monkeypatch.setattr(gateway, "catalog", catalog)
 
@@ -650,13 +655,10 @@ def test_upscale_settings_rejects_missing_model(tmp_path: Path, monkeypatch: pyt
 
 
 @pytest.mark.parametrize("quality", ["ultra", "LOW"])
-def test_upscale_settings_rejects_invalid_quality(engines: Path, quality: str):
-    _set_upscale(sr_model="", quality=quality)
+def test_unsupported_quality_fails_to_load(quality: str):
+    cache.SERVER_SETTINGS_FILE.write_text(json.dumps({"quality": quality}))
 
-    with pytest.raises(
-        RuntimeError,
-        match=r"^Configured quality must be one of: high, medium, low$",
-    ):
+    with pytest.raises(ReadError, match="quality"):
         gateway._upscale_settings()
 
 
@@ -675,7 +677,7 @@ def test_unsupported_max_resolution_fails_to_load(max_resolution: str):
 def test_upscale_settings_accepts_supported_values(
     engines: Path,
     max_resolution: cache.MaxResolution,
-    quality: str,
+    quality: cache.Quality,
 ):
     _set_upscale(sr_model="", max_resolution=max_resolution, quality=quality)
 
@@ -693,9 +695,6 @@ def test_upscale_settings_fills_defaults(engines: Path):
         "quality": "high",
         "sr_model": "",
     }
-
-    _set_upscale(sr_model="", quality="")
-    assert gateway._upscale_settings().get("quality") == "high"
 
 
 @pytest.mark.asyncio
@@ -754,9 +753,13 @@ def test_lifespan_initializes_and_shuts_down(
     settings = cache.load_server_settings()
     settings["transcode_dir"] = str(transcodes)
     cache.save_server_settings(settings)
+    # What an earlier release stored, for the startup migrations to settle.
+    stored = json.loads(cache.SERVER_SETTINGS_FILE.read_text())
+    cache.SERVER_SETTINGS_FILE.write_text(json.dumps({**stored, "vod_order": []}))
     sessions["running"] = _session(tmp_path / "running", url="http://up/live")
 
     with caplog.at_level("INFO", logger="netv.gateway"), TestClient(gateway.app) as client:
+        assert "vod_order" not in json.loads(cache.SERVER_SETTINGS_FILE.read_text())
         assert not (transcodes / "netv_transcode_orphan").exists()
         assert commands.get_settings().get("sr_model") == sr_model
         assert commands._sr_engine_dir == str(engines)
@@ -804,7 +807,9 @@ def test_authenticator_admits_a_lan_only_user_only_from_home(monkeypatch: pytest
     monkeypatch.setattr(auth, "verify_password", verify_password)
     assert not asyncio.run(authenticator.verify(_request("8.8.4.4"), "u", "p"))
     assert checked == ["u"]
-    assert len(authenticator._failures["8.8.4.4"]) == 1
+    assert len(authenticator.guard._clients["8.8.4.4"]) == 1
+    # A request with no address counts under "", as the web login's do.
+    assert set(authenticator.guard._clients) == {"8.8.8.8", "", "8.8.4.4"}
 
 
 def test_authenticator_evicts_oldest_success_entry_when_full(monkeypatch: pytest.MonkeyPatch):
@@ -818,56 +823,18 @@ def test_authenticator_evicts_oldest_success_entry_when_full(monkeypatch: pytest
     assert set(authenticator._success_cache) == {"new", fingerprint}
 
 
-def test_authenticator_bounds_failure_clients(monkeypatch: pytest.MonkeyPatch):
-    _authenticator_user(monkeypatch)
-    authenticator = gateway.GatewayAuthenticator(max_failure_clients=1)
-
-    assert not asyncio.run(authenticator.verify(_request("1.1.1.1"), "u", "bad"))
-    assert not asyncio.run(authenticator.verify(_request("2.2.2.2"), "u", "bad"))
-    assert not asyncio.run(authenticator.verify(_request("2.2.2.2"), "u", "bad"))
-
-    assert list(authenticator._failures) == ["2.2.2.2"]
-    assert len(authenticator._failures["2.2.2.2"]) == 2
-    assert len(authenticator._account_failures["u"]) == 3
-
-
 def test_authenticator_limits_an_account_guessed_from_away(monkeypatch: pytest.MonkeyPatch):
     _authenticator_user(monkeypatch)
-    auth.create_user("v", "q")
-    authenticator = gateway.GatewayAuthenticator(max_account_failures=2)
+    authenticator = gateway.GatewayAuthenticator()
+    authenticator.guard = auth.LoginGuard(max_account_failures=2)
     # Guesses from many addresses add up against the account they target.
     for ip in ("1.1.1.1", "2.2.2.2"):
         assert not asyncio.run(authenticator.verify(_request(ip), "u", "bad"))
     with pytest.raises(gateway.HTTPException) as exc_info:
         asyncio.run(authenticator.verify(_request("3.3.3.3"), "u", "p"))
     assert exc_info.value.status_code == 429
-    # No one locks everyone out: other accounts sign in, and so does this one at home.
-    assert asyncio.run(authenticator.verify(_request("4.4.4.4"), "v", "q"))
+    # Its owner still signs in at home.
     assert asyncio.run(authenticator.verify(_request("192.168.1.5"), "u", "p"))
-    # Nor do failures at home count against the account.
-    for _ in range(3):
-        assert not asyncio.run(authenticator.verify(_request("192.168.1.6"), "v", "bad"))
-    assert asyncio.run(authenticator.verify(_request("5.5.5.5"), "v", "q"))
-
-
-@pytest.mark.parametrize("now", [0.0, 1000.0])
-def test_authenticator_forgets_failures_outside_window(
-    monkeypatch: pytest.MonkeyPatch,
-    now: float,
-):
-    _authenticator_user(monkeypatch, now)
-    authenticator = gateway.GatewayAuthenticator(max_login_failures=1)
-    cutoff = now - authenticator.login_window_seconds
-    authenticator._failures = {
-        "1.1.1.1": [cutoff - 1, cutoff],
-        "2.2.2.2": [cutoff - 1, cutoff, cutoff + 1],
-    }
-    authenticator._account_failures = {"u": [cutoff - 1, cutoff], "w": [cutoff + 1]}
-
-    assert asyncio.run(authenticator.verify(_request("3.3.3.3"), "u", "p"))
-
-    assert authenticator._failures == {"2.2.2.2": [cutoff + 1]}
-    assert authenticator._account_failures == {"w": [cutoff + 1]}
 
 
 def test_healthcheck_reports_upscale_mode(gateway_client: GatewayClient):
@@ -915,16 +882,6 @@ def test_capabilities(
     assert client.get("/capabilities").json() == expected
 
 
-def test_available_upscale_models_requires_matching_engine(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setenv("SR_ENGINE_DIR", str(tmp_path))
-    (tmp_path / "other_720p_fp16.engine").write_bytes(b"engine")
-
-    assert gateway._available_upscale_models() == []
-
-
 def test_player_api_live_categories_include_unmapped_category(gateway_client: GatewayClient):
     client, snapshot = gateway_client
     snapshot.categories.append({"category_id": "77", "category_name": "Misc", "parent_id": 0})
@@ -934,14 +891,19 @@ def test_player_api_live_categories_include_unmapped_category(gateway_client: Ga
     assert [category["category_id"] for category in _records(response)] == ["src_1_news", "77"]
 
 
-def test_player_api_hides_unmapped_category_for_restricted_user(gateway_client: GatewayClient):
+def test_player_api_unmapped_category_goes_only_with_its_source(gateway_client: GatewayClient):
     client, snapshot = gateway_client
     snapshot.categories.append({"category_id": "77", "category_name": "Misc", "parent_id": 0})
+
+    def listed() -> list[MutablePlainTree]:
+        response = client.get("/player_api.php", params=_params(action="get_live_categories"))
+        return [category["category_id"] for category in _records(response)]
+
+    # Blocking another category leaves it, as the browser does.
     assert auth.set_user_limits("player", unavailable_groups=["cat:other"])
-
-    response = client.get("/player_api.php", params=_params(action="get_live_categories"))
-
-    assert [category["category_id"] for category in _records(response)] == ["src_1_news"]
+    assert listed() == ["src_1_news", "77"]
+    assert auth.set_user_limits("player", unavailable_groups=["source:src_1"])
+    assert listed() == []
 
 
 @pytest.mark.parametrize(
@@ -998,9 +960,13 @@ def test_short_epg_rejects_hidden_stream(gateway_client: GatewayClient):
 def test_short_epg_without_source_client_is_empty(
     gateway_client: GatewayClient,
     web: testing.FakeWeb,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ):
-    client, _ = gateway_client
-    _set_sources()
+    client, snapshot = gateway_client
+    # A playlist source has no provider API to ask.
+    _set_sources({**_source(), "type": "m3u"})
+    _serve_catalog(monkeypatch, tmp_path, snapshot)
 
     response = client.get(
         "/player_api.php",
@@ -1052,12 +1018,12 @@ def test_short_epg_upstream_failure_is_bad_gateway(
 def test_player_api_orders_by_views_preserving_category_order(gateway_client: GatewayClient):
     client, snapshot = gateway_client
 
-    def add(local_id: int, upstream_id: str, category: str) -> None:
+    def add(local_id: int, stream_id: str, category: str) -> None:
         stream = GatewayStream(
             local_id=local_id,
             source_id="src_1",
             source_type="xtream",
-            upstream_id=upstream_id,
+            stream_id=stream_id,
             direct_url="",
             access_group_ids=("src_1_news",),
             public={
@@ -1070,11 +1036,11 @@ def test_player_api_orders_by_views_preserving_category_order(gateway_client: Ga
         snapshot.streams.append(stream)
         snapshot.streams_by_id[local_id] = stream
 
-    add(42, "500", "sports")
-    add(43, "600", "src_1_news")
-    cache.record_live_view("player", "src_1", "500")
-    cache.record_live_view("player", "src_1", "500")
-    cache.record_live_view("player", "src_1", "600")
+    add(42, "src_1:500", "sports")
+    add(43, "src_1:600", "src_1_news")
+    cache.record_live_view("player", "src_1:500")
+    cache.record_live_view("player", "src_1:500")
+    cache.record_live_view("player", "src_1:600")
 
     response = client.get("/player_api.php", params=_params(action="get_live_streams"))
 
@@ -1117,7 +1083,7 @@ def test_playlist_sanitizes_values_and_defaults_group(gateway_client: GatewayCli
         local_id=stream.local_id,
         source_id=stream.source_id,
         source_type=stream.source_type,
-        upstream_id=stream.upstream_id,
+        stream_id=stream.stream_id,
         direct_url=stream.direct_url,
         access_group_ids=stream.access_group_ids,
         public={**stream.public, "name": 'Bad\r\n"Name"', "stream_icon": None, "category_id": "x"},
@@ -1392,7 +1358,7 @@ def test_live_stream_reaches_a_tuner_only_from_a_home_lineup(
         local_id=42,
         source_id="t",
         source_type="m3u",
-        upstream_id="5.1",
+        stream_id="5.1",
         direct_url=tuner,
         access_group_ids=("src_1_news",),
         public={**snapshot.streams[0].public, "stream_id": 42},
@@ -1418,7 +1384,7 @@ def _bare_stream(source_type: str, direct_url: str) -> GatewayStream:
         local_id=1,
         source_id="s",
         source_type=source_type,
-        upstream_id="7",
+        stream_id="7",
         direct_url=direct_url,
         access_group_ids=(),
         public={},

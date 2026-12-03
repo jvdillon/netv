@@ -81,12 +81,19 @@ def test_duration_minutes_rounds_up_and_clamps():
 class TestTimeshiftUrl:
     def test_uses_upstream_time_zone(self):
         start = datetime(2026, 7, 1, 18, 30, tzinfo=timezone.utc)
-        url = catchup.timeshift_url(_stream(), start, 60, ZoneInfo("Europe/Amsterdam"))
+        url = catchup.timeshift_url(
+            _source("http://upstream.test:8080/"),
+            _stream(),
+            start,
+            60,
+            ZoneInfo("Europe/Amsterdam"),
+        )
         assert url == "http://upstream.test:8080/timeshift/user/p%23ss/60/2026-07-01:20-30/42.ts"
 
     def test_winter_offset_and_extension(self):
         start = datetime(2026, 1, 15, 23, 15, tzinfo=timezone.utc)
         url = catchup.timeshift_url(
+            _source("http://upstream.test"),
             _stream(stream_id="7"),
             start,
             45,
@@ -97,8 +104,14 @@ class TestTimeshiftUrl:
 
     def test_keeps_base_path_and_takes_last_id_part(self):
         start = datetime(2026, 1, 15, 23, 15, tzinfo=timezone.utc)
-        stream = _stream(source_url="http://upstream.test/X/", stream_id="src_1_42")
-        url = catchup.timeshift_url(stream, start, 45, timezone.utc)
+        source = _source("http://upstream.test/X/")
+        url = catchup.timeshift_url(
+            source,
+            _stream(stream_id="src_1_0:42"),
+            start,
+            45,
+            timezone.utc,
+        )
         assert url == "http://upstream.test/X/timeshift/user/p%23ss/45/2026-01-15:23-15/42.ts"
 
 
@@ -158,13 +171,15 @@ def _upstream(monkeypatch: pytest.MonkeyPatch, body: bytes) -> testing.FakeWeb:
     return web
 
 
+def _source(base_url: str) -> XtreamClient:
+    """The archive's source as configured now."""
+    return XtreamClient(base_url=base_url, username="user", password="p#ss")
+
+
 def _stream(**overrides: MutablePlainTree) -> ProviderRecord:
     stream: ProviderRecord = {
-        "stream_id": "src1_42",
+        "stream_id": "src1:42",
         "source_type": "xtream",
-        "source_url": "http://upstream.test:8080/",
-        "source_username": "user",
-        "source_password": "p#ss",
         "tv_archive": 1,
         "tv_archive_duration": "3",
     }

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 
 import hashlib
@@ -11,25 +10,13 @@ import json
 import re
 import time
 
+from starlette.requests import Request
+
 import pytest
 
-from netv import auth
+from netv import auth, cache, testing
 
 
-@pytest.fixture
-def auth_module(tmp_path: Path) -> Iterator[None]:
-    """Point auth at a temp settings file."""
-    original_server = auth.SERVER_SETTINGS_FILE
-    original_users = auth.USERS_DIR
-    auth.SERVER_SETTINGS_FILE = tmp_path / "server_settings.json"
-    auth.USERS_DIR = tmp_path / "users"
-    auth.USERS_DIR.mkdir(exist_ok=True)
-    yield
-    auth.SERVER_SETTINGS_FILE = original_server
-    auth.USERS_DIR = original_users
-
-
-@pytest.mark.usefixtures("auth_module")
 class TestPasswordHashing:
     def test_hash_password_creates_salt(self):
         hashed = auth._hash_password("mypassword")
@@ -83,21 +70,21 @@ class TestPasswordHashing:
         # Through auth's own KDF, which tests swap for a one-round one.
         key = auth.hashlib.pbkdf2_hmac("sha256", b"pw", salt.encode(), 100_000).hex()
         auth.create_user("alice", "other")
-        settings = json.loads(auth.SERVER_SETTINGS_FILE.read_text())
+        settings = json.loads(cache.SERVER_SETTINGS_FILE.read_text())
         settings["users"]["alice"]["password"] = f"{salt}:{key}"
-        auth.SERVER_SETTINGS_FILE.write_text(json.dumps(settings))
+        cache.SERVER_SETTINGS_FILE.write_text(json.dumps(settings))
         assert not auth.verify_password("alice", "wrong")
         assert (
-            json.loads(auth.SERVER_SETTINGS_FILE.read_text())["users"]["alice"]["password"]
+            json.loads(cache.SERVER_SETTINGS_FILE.read_text())["users"]["alice"]["password"]
             == f"{salt}:{key}"
         )
         assert auth.verify_password("alice", "pw")
-        stored = json.loads(auth.SERVER_SETTINGS_FILE.read_text())["users"]["alice"]["password"]
+        stored = json.loads(cache.SERVER_SETTINGS_FILE.read_text())["users"]["alice"]["password"]
         assert stored.startswith("pbkdf2_sha256$600000$")
         assert auth.verify_password("alice", "pw")
         # A current hash is left alone.
         assert (
-            json.loads(auth.SERVER_SETTINGS_FILE.read_text())["users"]["alice"]["password"]
+            json.loads(cache.SERVER_SETTINGS_FILE.read_text())["users"]["alice"]["password"]
             == stored
         )
 
@@ -116,7 +103,6 @@ class TestPasswordHashing:
         assert not auth._verify_hashed_password("wrong", hashed)
 
 
-@pytest.mark.usefixtures("auth_module")
 class TestUserManagement:
     def test_is_setup_required_no_users(self):
         assert auth.is_setup_required()
@@ -135,13 +121,12 @@ class TestUserManagement:
         assert auth.is_admin("alice")
         assert not auth.is_admin("bob")
         assert not auth.is_admin("nobody")
-        assert (auth.USERS_DIR / "bob").is_dir()
+        assert (cache.USERS_DIR / "bob").is_dir()
 
     def test_invalid_stored_hash_rejected(self):
         assert not auth._verify_hashed_password("pw", "nocolon")
 
 
-@pytest.mark.usefixtures("auth_module")
 class TestDeleteUser:
     def test_no_settings_file(self):
         assert not auth.delete_user("alice")
@@ -164,7 +149,7 @@ class TestDeleteUser:
         auth.create_user("alice", "pw")
         auth.create_user("bob", "pw", admin=True)
         auth.create_user("carol", "pw")
-        f = auth.SERVER_SETTINGS_FILE
+        f = cache.SERVER_SETTINGS_FILE
         settings = json.loads(f.read_text())
         settings["sources"] = [
             {"name": "a", "users": ["alice", "bob"]},
@@ -187,7 +172,7 @@ class TestDeleteUser:
     def test_delete_ignores_malformed_sources(self):
         auth.create_user("alice", "pw")
         auth.create_user("bob", "pw", admin=True)
-        f = auth.SERVER_SETTINGS_FILE
+        f = cache.SERVER_SETTINGS_FILE
         settings = json.loads(f.read_text())
         settings["sources"] = {"alice": True}
         f.write_text(json.dumps(settings))
@@ -200,7 +185,6 @@ class TestDeleteUser:
         assert auth.is_setup_required()
 
 
-@pytest.mark.usefixtures("auth_module")
 class TestChangePassword:
     def test_no_settings_file(self):
         assert not auth.change_password("alice", "new")
@@ -222,7 +206,6 @@ class TestChangePassword:
         assert auth.change_password("alice", "new", current_password="pw")
 
 
-@pytest.mark.usefixtures("auth_module")
 class TestSetAdmin:
     def test_no_settings_file(self):
         assert not auth.set_admin("alice", True)
@@ -248,7 +231,6 @@ class TestSetAdmin:
         assert not auth.is_admin("bob")
 
 
-@pytest.mark.usefixtures("auth_module")
 class TestUserLimits:
     def test_defaults(self):
         auth.create_user("alice", "pw")
@@ -288,37 +270,6 @@ class TestUserLimits:
         ]
 
 
-class TestGetSettingsFile:
-    @pytest.fixture(autouse=True)
-    def _isolated(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.delenv("NETV_DATA_DIR", raising=False)
-        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
-        monkeypatch.setattr(auth, "APP_DIR", tmp_path)
-        monkeypatch.setattr(auth, "CACHE_DIR", tmp_path / ".cache")
-        monkeypatch.setattr(
-            auth,
-            "SERVER_SETTINGS_FILE",
-            tmp_path / ".cache" / "server_settings.json",
-        )
-        monkeypatch.setattr(auth, "USERS_DIR", tmp_path / ".cache" / "users")
-
-    def test_legacy_dir_moved_to_user_data_dir(self, tmp_path: Path):
-        (tmp_path / "cache").mkdir()
-        (tmp_path / "cache" / "server_settings.json").write_text("{}")
-        state = tmp_path / "xdg" / "netv"
-        assert auth._get_settings_file() == state / "server_settings.json"
-        assert state == auth.CACHE_DIR
-        assert state / "users" == auth.USERS_DIR
-        assert (state / "server_settings.json").exists()
-
-    def test_default_dir_without_legacy(self, tmp_path: Path):
-        (tmp_path / "pyproject.toml").touch()
-        state = tmp_path / "xdg" / "netv"
-        assert auth._get_settings_file() == state / "server_settings.json"
-        assert state / "users" == auth.USERS_DIR
-
-
-@pytest.mark.usefixtures("auth_module")
 class TestTokens:
     def test_create_and_verify_token(self):
         token = auth.create_token({"sub": "admin"})
@@ -390,7 +341,6 @@ class TestTokens:
         assert auth.session_user(early, "8.8.8.8") is None
 
 
-@pytest.mark.usefixtures("auth_module")
 class TestUrlSignatures:
     def test_logo_url_signature_verifies_only_its_url(self):
         sig = auth.logo_url_signature("http://x/a.png")
@@ -407,16 +357,18 @@ class TestUrlSignatures:
     ):
         auth.create_user("ann", "pw")
         url = "http://provider/live/someone/s3cret/1.m3u8"
-        ref = auth.stream_ref("ann", url)
+        ref = auth.stream_ref("ann", url, source_id="")
         # A browser holds only the ref: no provider, account, or password in it.
         assert not {"provider", "someone", "s3cret", "http"} & set(re.split(r"[^a-z0-9]", ref))
         assert "s3cret" not in ref
-        assert auth.stream_ref_target(ref) == ("ann", url, False)
-        # Whether the stream is on the home network rides along, for its relay.
-        assert auth.stream_ref_target(auth.stream_ref("ann", url, lan=True)) == ("ann", url, True)
+        assert auth.stream_ref_target(ref) == ("ann", url, False, "")
+        # Whether the stream is on the home network rides along, for its relay; so does
+        # the source that listed it, which a client cannot claim.
+        home = auth.stream_ref("ann", url, source_id="s1", lan=True)
+        assert auth.stream_ref_target(home) == ("ann", url, True, "s1")
         # One issuer makes many refs, reading the account once.
         issue = auth.stream_ref_issuer("ann", lan=False)
-        assert auth.stream_ref_target(issue(url)) == ("ann", url, False)
+        assert auth.stream_ref_target(issue(url, "s1")) == ("ann", url, False, "s1")
         # Forged, mangled, or another server's refs name nothing.
         for bad in (
             "",
@@ -430,7 +382,7 @@ class TestUrlSignatures:
         # A ref lasts as long as a session.
         now = time.time()
         monkeypatch.setattr(time, "time", lambda: now + 86_400 * 7 - 60)
-        assert auth.stream_ref_target(ref) == ("ann", url, False)
+        assert auth.stream_ref_target(ref) == ("ann", url, False, "")
         monkeypatch.setattr(time, "time", lambda: now + 86_400 * 7 + 60)
         assert auth.stream_ref_target(ref) is None
 
@@ -438,24 +390,26 @@ class TestUrlSignatures:
         auth.create_user("ann", "pw")
         auth.create_user("bob", "pw", admin=True)
         url = "http://provider/1.ts"
-        ref = auth.stream_ref("ann", url)
+        ref = auth.stream_ref("ann", url, source_id="")
         # A shared link stops when its owner changes the password, like a session.
         assert auth.change_password("ann", "new")
         assert auth.stream_ref_target(ref) is None
-        ref = auth.stream_ref("ann", url)
+        ref = auth.stream_ref("ann", url, source_id="")
         # Nor does a deleted account's link come back when its name is reused.
         assert auth.delete_user("ann")
         assert auth.stream_ref_target(ref) is None
         auth.create_user("ann", "new")
         assert auth.stream_ref_target(ref) is None
         # A ref for no account names nothing.
-        assert auth.stream_ref_target(auth.stream_ref("ghost", url)) is None
+        assert auth.stream_ref_target(auth.stream_ref("ghost", url, source_id="")) is None
         # Nor does one in an earlier release's shape, left open in a page.
-        old = auth._stream_cipher().encrypt(b'["bob","http://provider/1.ts"]').decode()
-        assert auth.stream_ref_target(old) is None
+        for shape in (
+            b'["bob","http://provider/1.ts"]',
+            b'["bob","http://provider/1.ts","",false]',
+        ):
+            assert auth.stream_ref_target(auth._stream_cipher().encrypt(shape).decode()) is None
 
 
-@pytest.mark.usefixtures("auth_module")
 class TestSecretKey:
     def test_get_secret_key_generates_and_persists(self):
         key1 = auth._get_secret_key()
@@ -476,7 +430,6 @@ class TestSecretKey:
         assert auth._get_secret_key() == key
 
 
-@pytest.mark.usefixtures("auth_module")
 def test_a_lan_only_user_is_allowed_only_from_private_addresses():
     # Before any account exists there is no one to limit.
     assert not auth._get_settings_file().exists()
@@ -536,7 +489,84 @@ def test_a_lan_only_user_is_allowed_only_from_private_addresses():
     assert auth.allowed_from("kid", "8.8.8.8")
 
 
-@pytest.mark.usefixtures("auth_module")
+def test_auth_keeps_its_records_where_cache_keeps_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(cache, "SERVER_SETTINGS_FILE", tmp_path / "moved.json")
+    auth.create_user("alice", "pw")
+    assert "alice" in json.loads((tmp_path / "moved.json").read_text())["users"]
+    assert (cache.USERS_DIR / "alice").is_dir()
+
+
+def test_a_sign_in_that_upgrades_a_hash_keeps_writes_made_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    auth.create_user("alice", "pw")
+    settings = json.loads(cache.SERVER_SETTINGS_FILE.read_text())
+    settings["users"]["alice"]["password"] = auth._hash_password("pw", "a" * 32, rounds=1)
+    cache.SERVER_SETTINGS_FILE.write_text(json.dumps(settings))
+    hash_password = auth._hash_password
+
+    def slow_hash(password: str, salt: str | None = None, *, rounds: int = 600_000) -> str:
+        # The admin saves a setting while the sign-in hashes the password anew.
+        if salt is None:
+            saved = cache.load_server_settings()
+            saved["transcode_mode"] = "always"
+            cache.save_server_settings(saved)
+        return hash_password(password, salt, rounds=rounds)
+
+    monkeypatch.setattr(auth, "_hash_password", slow_hash)
+    assert auth.verify_password("alice", "pw")
+    assert cache.load_server_settings()["transcode_mode"] == "always"
+    stored = json.loads(cache.SERVER_SETTINGS_FILE.read_text())["users"]["alice"]["password"]
+    assert stored.startswith("pbkdf2_sha256$600000$")
+
+
+def test_a_sign_in_never_upgrades_over_a_password_changed_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    auth.create_user("alice", "pw")
+    settings = json.loads(cache.SERVER_SETTINGS_FILE.read_text())
+    settings["users"]["alice"]["password"] = auth._hash_password("pw", "a" * 32, rounds=1)
+    cache.SERVER_SETTINGS_FILE.write_text(json.dumps(settings))
+    hash_password = auth._hash_password
+
+    def racing_hash(password: str, salt: str | None = None, *, rounds: int = 600_000) -> str:
+        if salt is None and password == "pw":
+            monkeypatch.setattr(auth, "_hash_password", hash_password)
+            assert auth.change_password("alice", "new")
+        return hash_password(password, salt, rounds=rounds)
+
+    monkeypatch.setattr(auth, "_hash_password", racing_hash)
+    assert auth.verify_password("alice", "pw")
+    assert auth.verify_password("alice", "new")
+    assert not auth.verify_password("alice", "pw")
+
+
+def test_restrictions_block_live_channels_alike_everywhere():
+    auth.create_user("admin", "pw")
+    auth.create_user("kid", "pw")
+    cache.save_server_settings(
+        {
+            **cache.load_server_settings(),
+            "sources": [
+                {"id": "mine", "name": "M", "type": "m3u", "url": "http://m"},
+                {"id": "theirs", "name": "T", "type": "m3u", "url": "http://t", "users": []},
+            ],
+        },
+    )
+    assert auth.set_user_limits("kid", unavailable_groups=["cat:7"])
+    kid = auth.unavailable_groups("kid")
+    # A source not assigned to the user is blocked whole; an admin is assigned every one.
+    assert kid == {"cat:7", "source:theirs", "movies:theirs", "series:theirs"}
+    assert auth.unavailable_groups("admin") == set()
+    assert auth.live_allowed("mine", ["1"], kid)
+    assert auth.live_allowed("mine", [], kid)
+    assert not auth.live_allowed("mine", ["1", "7"], kid)
+    assert not auth.live_allowed("theirs", [], kid)
+
+
 def test_user_writes_keep_unrelated_settings():
     settings_file = auth._get_settings_file()
     settings_file.write_text(json.dumps({"transcode_mode": "always", "future": {"x": [1]}}))
@@ -549,7 +579,6 @@ def test_user_writes_keep_unrelated_settings():
     assert saved["users"]["alice"]["max_streams_per_source"] == {"s": 1}
 
 
-@pytest.mark.usefixtures("auth_module")
 def test_user_writes_keep_unknown_record_keys():
     auth.create_user("alice", "pw")
     auth.create_user("bob", "pw")
@@ -567,6 +596,67 @@ def test_user_writes_keep_unknown_record_keys():
     assert alice["max_streams_per_source"] == {"s": 1}
     assert auth.verify_password("alice", "new")
     assert list(json.loads(settings_file.read_text())["users"]) == ["alice"]
+
+
+def test_login_guard_limits_an_address_until_it_signs_in(monkeypatch: pytest.MonkeyPatch):
+    testing.install_clock(monkeypatch, testing.FakeClock(now=1000.0), auth)
+    guard = auth.LoginGuard(max_client_failures=2)
+    for _ in range(2):
+        assert not guard.blocked("192.168.1.2", "u")
+        guard.record("192.168.1.2", "u", valid=False)
+    assert guard.blocked("192.168.1.2", "u")
+    assert not guard.blocked("192.168.1.3", "u")
+    # A sign-in clears its address's typos.
+    guard.record("192.168.1.2", "u", valid=True)
+    assert not guard.blocked("192.168.1.2", "u")
+
+
+def test_login_guard_limits_an_account_guessed_from_away(monkeypatch: pytest.MonkeyPatch):
+    testing.install_clock(monkeypatch, testing.FakeClock(now=1000.0), auth)
+    guard = auth.LoginGuard(max_account_failures=2)
+    # Guesses from many addresses add up against the account they target.
+    for address in ("1.1.1.1", "2.2.2.2"):
+        guard.record(address, "u", valid=False)
+    assert guard.blocked("3.3.3.3", "u")
+    # No one locks everyone out: other accounts, and this one at home, sign in.
+    assert not guard.blocked("3.3.3.3", "v")
+    assert not guard.blocked("192.168.1.5", "u")
+    # Nor do failures at home count against an account.
+    for _ in range(3):
+        guard.record("192.168.1.6", "v", valid=False)
+    assert not guard.blocked("5.5.5.5", "v")
+
+
+def test_login_guard_forgets_failures_outside_its_window(monkeypatch: pytest.MonkeyPatch):
+    clock = testing.FakeClock(now=1000.0)
+    testing.install_clock(monkeypatch, clock, auth)
+    guard = auth.LoginGuard(window_sec=300, max_client_failures=1, max_account_failures=1)
+    guard.record("1.1.1.1", "u", valid=False)
+    clock.now += 299
+    assert guard.blocked("1.1.1.1", "u")
+    clock.now += 1
+    assert not guard.blocked("1.1.1.1", "u")
+    assert (guard._clients, guard._accounts) == ({}, {})
+
+
+def test_login_guard_keeps_failures_for_at_most_max_keys(monkeypatch: pytest.MonkeyPatch):
+    clock = testing.FakeClock(now=1000.0)
+    testing.install_clock(monkeypatch, clock, auth)
+    guard = auth.LoginGuard(max_keys=1)
+    for address in ("1.1.1.1", "2.2.2.2", "2.2.2.2"):
+        guard.record(address, "u", valid=False)
+        clock.now += 1
+    # The stalest address goes; the account's count goes on.
+    assert guard._clients == {"2.2.2.2": [1001.0, 1002.0]}
+    assert guard._accounts == {"u": [1000.0, 1001.0, 1002.0]}
+
+
+@pytest.mark.parametrize(("client", "address"), [(None, ""), (("8.8.8.8", 1), "8.8.8.8")])
+def test_client_address_is_empty_without_a_client(
+    client: tuple[str, int] | None,
+    address: str,
+):
+    assert auth.client_address(Request({"type": "http", "client": client})) == address
 
 
 if __name__ == "__main__":
