@@ -118,6 +118,15 @@ def test_the_shapes_are_every_one_detections_approved():
     assert _tracker([_FULL] * 2 + [_SCOPE] * 2).shapes == (CropBox(), _SCOPE_BOX)
 
 
+def test_a_shape_measured_again_within_jitter_is_one_shape():
+    """Its newer edges replace the older: a channel's few learned shapes stay distinct."""
+    again = (0, 142, 1920, 796)
+    again_box = CropBox(top=round(142 / 1080, 4), height=round(796 / 1080, 4))
+    tracker = _tracker([_SCOPE] * 2 + [_PILLAR] * 2 + [again] * 2)
+    assert tracker.picture == again_box
+    assert tracker.shapes == (again_box, CropBox(left=0.125, width=0.75))
+
+
 @pytest.mark.parametrize(
     ("learned", "uneven"),
     [
@@ -517,6 +526,53 @@ def test_detections_are_read_from_the_metadata_filter_s_lines():
     reader = DetectionReader()
     parsed = [d for line in lines if (d := reader.feed(line)) is not None]
     assert parsed == [Detection(x=0, y=140, w=1920, h=800, pts=10.0)]
+
+
+def test_a_detection_carries_its_frame_s_size_from_showinfo():
+    """A stream can change frame size mid-file: each crop is read against its own frame."""
+    showinfo = (
+        b"[Parsed_showinfo_0 @ 0x7f] n:   3 pts:  40 pts_time:0.04 duration:42 fmt:yuv420p "
+        b"cl:topleft sar:%s s:%s i:P iskey:1 type:I\n"
+    )
+    lines = [
+        showinfo % (b"10/11", b"704x480"),
+        b"frame:0    pts:900000  pts_time:10\n",
+        *(
+            f"lavfi.cropdetect.{k}={v}\n".encode()
+            for k, v in zip("xywh", (88, 60, 528, 360), strict=True)
+        ),
+        b"lavfi.cropdetect.limit=0.070588\n",
+        showinfo % (b"1/1", b"1302x704"),
+        b"frame:1    pts:990000  pts_time:11\n",
+        *(
+            f"lavfi.cropdetect.{k}={v}\n".encode()
+            for k, v in zip("xywh", (0, 8, 1302, 696), strict=True)
+        ),
+        b"lavfi.cropdetect.limit=0.070588\n",
+        # An unknown sample aspect (0/1) is square.
+        showinfo % (b"0/1", b"720x576"),
+        b"frame:2    pts:1080000  pts_time:12\n",
+        *(
+            f"lavfi.cropdetect.{k}={v}\n".encode()
+            for k, v in zip("xywh", (0, 0, 720, 576), strict=True)
+        ),
+        b"lavfi.cropdetect.limit=0.070588\n",
+    ]
+    reader = DetectionReader()
+    parsed = [d for line in lines if (d := reader.feed(line)) is not None]
+    assert [(d.width, d.height, round(d.aspect, 3)) for d in parsed] == [
+        (704, 480, 1.333),
+        (1302, 704, 1.849),
+        (720, 576, 1.25),
+    ]
+
+
+def test_a_picture_is_settled_once_measured():
+    """Before, the whole frame or a seen shape standing in for a dark scene's bars."""
+    assert not _tracker([]).settled
+    # A dark scene a standard shape explains: no evidence of the bars.
+    assert not _tracker([(0, 200, 1920, 600)] * 2).settled
+    assert _tracker([_SCOPE] * 2).settled
 
 
 if __name__ == "__main__":

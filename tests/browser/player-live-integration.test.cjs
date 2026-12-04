@@ -124,6 +124,9 @@ async function player({
   viewerIds = true,
   embeddedCaptions = false,
   resumePosition = 0,
+  // What the server's start response says of seeking: a VOD session seeks, a live one
+  // (a movie its server cannot seek, played as a recording) does not.
+  serverSeekable = isVod && !catchup,
   // Loads app.js first, as base.html does, so its page-wide keys run too.
   app = false,
   ccStyle = {},
@@ -431,6 +434,7 @@ async function player({
           subtitles,
           seek_offset: seekOffset,
           transcoded_duration: transcodedDuration,
+          seekable: serverSeekable,
           playlist: `/transcode/${id}/${isVod ? "stream" : "low"}.m3u8${
             !isVod && startGeneration ? `?generation=${startGeneration}` : ""
           }`,
@@ -1597,6 +1601,27 @@ test("an archive opens at its own start, not a saved position", async () => {
     null,
   );
 });
+
+for (const serverSeekable of [true, false]) {
+  test(`a movie the server says ${serverSeekable ? "seeks" : "cannot seek"} is played so`, async () => {
+    const p = await player({ isVod: true, serverSeekable });
+    p.video.currentTime = 300;
+    await p.video.emit("pause");
+    const slider = p.elements.get("progress-seek");
+    slider.value = "75";
+    await slider.emit("input");
+    await slider.emit("change");
+    const asked = (path) => p.calls.some((call) => call.url.startsWith(path));
+    assert.equal(asked("/transcode/seek/"), serverSeekable);
+    // Its saved place would resume nowhere: the recording starts at its start.
+    assert.equal(asked("/api/watch-position"), serverSeekable);
+    assert.equal(
+      p.elements.get("menu-jump").classList.contains("hidden"),
+      !serverSeekable,
+    );
+    assert.deepEqual(p.errors, []);
+  });
+}
 
 test("an archive starts as the live channel it is", async () => {
   const p = await player({ catchup: true });

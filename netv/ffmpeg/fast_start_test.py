@@ -517,6 +517,15 @@ def test_a_spliced_playlist_continues_through_another_switch(tmp_path: pathlib.P
     assert "#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n" in rolled
 
 
+def test_a_spliced_playlist_ends_where_its_new_worker_s_ends(tmp_path: pathlib.Path):
+    """A recording's worker ends its playlist with its file: players then stop there."""
+    low = _rendition(tmp_path, "low", [10, 11], msn=5)
+    up = _rendition(tmp_path, "up", [12, 13], msn=0) + "#EXT-X-ENDLIST\n"
+    spliced = fast_start.splice_playlists(low, up, 0, list_size=4)
+    assert spliced.endswith("up_000001.ts\n#EXT-X-ENDLIST\n")
+    assert fast_start.splice_playlists(low, up, None, list_size=4) == low
+
+
 def test_segment_durations_are_read_as_listed():
     content = (
         "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:7\n"
@@ -1279,10 +1288,10 @@ def test_hls_source_command_remuxes_to_stdout():
     assert "-user_agent" not in fast_start.source_command(url, None, "")
 
 
-def test_an_archive_is_remuxed_at_real_time_after_a_burst():
-    """An archive arrives ~40x faster than it plays; the live window would outrun it."""
+def test_a_recording_is_remuxed_at_real_time_after_a_burst():
+    """A recording arrives ~40x faster than it plays; the live window would outrun it."""
     url = "http://provider.test/timeshift/u/p/120/2026-12-03:16-15/7.ts"
-    cmd = fast_start.source_command(url, None, "", archive_burst_sec=10)
+    cmd = fast_start.source_command(url, None, "", recording_burst_sec=10)
     assert cmd[cmd.index("-i") - 8 : cmd.index("-i") + 2] == [
         "-readrate",
         "1",
@@ -1395,8 +1404,9 @@ def test_the_bar_detector_decodes_only_keyframes():
         "ffmpeg",
         "-copyts",
         "-hide_banner",
+        "-nostats",
         "-loglevel",
-        "error",
+        "info",
         "-analyzeduration",
         "300000",
         "-skip_frame",
@@ -1408,6 +1418,7 @@ def test_the_bar_detector_decodes_only_keyframes():
         "-map",
         "0:v:0",
         "-filter:v",
+        "showinfo=checksum=0,"
         "drawbox=x=0:y=0:w=iw:h=ih/100:c=black:t=fill,"
         "drawbox=x=0:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
         "drawbox=x=iw*4/5:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
@@ -1481,6 +1492,7 @@ def test_the_bar_detector_finds_a_letterboxed_channel_s_shape(
             fast_start.detector_command(),
             stdin=relay,
             stdout=theirs.fileno(),
+            stderr=subprocess.STDOUT,
             check=True,
         )
         theirs.close()
@@ -1489,6 +1501,8 @@ def test_the_bar_detector_finds_a_letterboxed_channel_s_shape(
     times = []
     for line in detections:
         if (detection := reader.feed(line)) is not None:
+            # Each crop is read against its own frame's size.
+            assert (detection.width, detection.height) == (1920, 1080)
             tracker.feed(detection)
             times.append(detection.pts)
     assert tracker.picture == picture

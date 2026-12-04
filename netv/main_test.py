@@ -895,6 +895,7 @@ async def test_adaptive_start_uses_shared_backend(auth_client: TestClient, fast_
         "subtitles": [],
         "duration": 0,
         "seek_offset": 0,
+        "seekable": False,
     }
     # The viewer's session is reused: still one worker and one upstream connection.
     assert len(fast_live.launcher.launches) == 1

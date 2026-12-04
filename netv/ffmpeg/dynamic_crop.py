@@ -1,17 +1,19 @@
 """Black-bar cropping: the picture shape a stream's detections settle on.
 
 Two facts decide it. Dark picture beside a bar reads as more bar, never less, so a
-measured bar bounds the real one from above. Real bars are even, within two percent,
-and on one axis, save a standard shape windowboxed in an SD frame. A detection's estimate is therefore its bars with each one at most two
-percent thicker than the other on its axis, and none on an axis whose thinner bar is
-none.
+measured bar bounds the real one from above. Real bars are even, within cropdetect's
+jitter (``jitter_pixels``, a number of pixels set by the frame's size), and on one
+axis, save a standard shape windowboxed in an SD frame. A detection's estimate is
+therefore its bars with each one at most twice the jitter thicker than the other on its
+axis, and none on an axis whose thinner bar is within the jitter.
 
 The estimate is the next shape when its measured bars are even and on one axis, or when
 a shape seen before explains them: each of its bars at most the one measured, and the
-thinner bar of each axis matched. Otherwise the detection is a dark scene, which only
-widens the shape where it shows picture. A shape changes once two detections in a row
-agree on it, and bars within one percent of the frame are one shape, which absorbs
-cropdetect's jitter. Shapes an earlier session of the stream approved count as seen.
+thinner bar of each axis matched; bars it explains within the jitter are cut where
+measured. Otherwise the detection is a dark scene, which only widens the shape where it
+shows picture. A shape changes once two detections in a row agree on it, and bars
+within the jitter are one shape. Shapes an earlier session of the stream approved count
+as seen.
 
 Before changing anything about black bars, read docs/cropbox.md beside this file: the
 streams to check by hand, and how.
@@ -47,14 +49,19 @@ class Detection:
     w: int
     h: int
     pts: float
+    # The frame's size and shown aspect, from its showinfo line; 0 when unknown.
+    width: int = 0
+    height: int = 0
+    aspect: float = 0.0
 
 
 class DetectionReader:
-    """Reassembles detections from the lines ffmpeg's metadata filter prints."""
+    """Reassembles detections from the lines ffmpeg's metadata and showinfo filters print."""
 
     def __init__(self) -> None:
         self._pts: float | None = None
         self._values: dict[str, float] = {}
+        self._size = (0, 0, 0.0)
 
     def feed(self, line: bytes) -> Detection | None:
         """Take one line; return the detection it completes, if any.
@@ -66,7 +73,12 @@ class DetectionReader:
             detection: The frame's detection once its last key, the limit, arrives.
         """
         text = line.decode(errors="replace").strip()
-        if frame := re.match(r"frame:\d+\s+pts:\S+\s+pts_time:(\S+)", text):
+        # Showinfo describes each frame before cropdetect measures it.
+        if shown := re.search(r"\bsar:(\d+)/(\d+) .*\bs:(\d+)x(\d+)", text):
+            sar_num, sar_den, width, height = map(int, shown.groups())
+            sar = sar_num / sar_den if sar_num and sar_den else 1.0
+            self._size = (width, height, width * sar / height)
+        elif frame := re.match(r"frame:\d+\s+pts:\S+\s+pts_time:(\S+)", text):
             self._pts = float(frame[1])
             self._values = {}
         elif value := re.fullmatch(r"lavfi\.cropdetect\.(\w+)=(-?[\d.]+)", text):
@@ -75,12 +87,16 @@ class DetectionReader:
             return None
         values, pts = self._values, self._pts
         self._pts = None
+        width, height, aspect = self._size
         return Detection(
             x=int(values["x"]),
             y=int(values["y"]),
             w=int(values["w"]),
             h=int(values["h"]),
             pts=pts,
+            width=width,
+            height=height,
+            aspect=aspect,
         )
 
 
@@ -142,6 +158,11 @@ class CropTracker:
         return self._fractions(self._approved)
 
     @property
+    def settled(self) -> bool:
+        """Whether the picture is measured, not the whole frame or a seen shape standing in."""
+        return self._settled
+
+    @property
     def shapes(self) -> tuple[CropBox, ...]:
         """Every shape detections approved, as fractions of the frame, first first."""
         return tuple(map(self._fractions, self._approvals))
@@ -162,8 +183,8 @@ class CropTracker:
             detection.x,
             self._width - detection.x - detection.w,
         )
-        # Each axis's bars, rows then columns: none when the thinner is none; else each
-        # at most two percent beyond the thinner, since real bars are even.
+        # Each axis's bars, rows then columns: none when the thinner is within the jitter;
+        # else each at most twice the jitter beyond the thinner, since real bars are even.
         estimate = [0, 0, 0, 0]
         even = True
         for i in (0, 2):
@@ -213,7 +234,13 @@ class CropTracker:
         if self._settled:
             if self._approved not in self._seen:
                 self._seen.append(self._approved)
-            if self._approved not in self._approvals:
+            # A shape measured again within jitter is the same shape, at its newer edges.
+            near = [
+                i for i, shape in enumerate(self._approvals) if self._near(shape, self._approved)
+            ]
+            if near:
+                self._approvals[near[0]] = self._approved
+            else:
                 self._approvals.append(self._approved)
 
     # No bar of ``shape`` is thicker than measured, and each axis's thinner bar matches.

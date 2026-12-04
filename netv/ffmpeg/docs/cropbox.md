@@ -46,6 +46,7 @@ Paths: first play; long play across shape changes; cast.
 | With subtitles | cut continues; subtitles stay in sync past the recut |
 | Shape changes mid-movie (intro, flat/scope switch) | follows the change; report how long bars show |
 | Video copied, not re-encoded | detection still runs; cut once re-encoded |
+| Frame size changes mid-file (an intro at another size) | cut sized to the frames after the change; no picture cut |
 
 Paths: first play; seek forward; seek back into cut segments (no mixed frame sizes
 without a discontinuity); reopen (resume of a cached session); cast.

@@ -231,16 +231,19 @@ class _FastLivePlan:
     # Whether the client can play Dolby audio, not whether this source has it.
     audio_passthrough: bool
     dvr: bool
-    # "show" runs no bar detector; players hide the bars it finds otherwise.
+    # "cut" runs a bar detector and re-encodes at each new picture; "show" keeps the frame.
     bars: BarsMode
+    # A finite file played as a broadcast (an archive, or a movie that cannot seek):
+    # paced to real time, and ending with its last byte, not stalled.
+    recording: bool = False
 
     def relay(self) -> Relay:
-        """A relay opening the session's one upstream connection."""
-        # Wall-clock stats date the source: the first byte's time is its origin.
-        return Relay(
-            functools.partial(_open_source, self.source_url, self.user_agent, self.source_id),
-            clock=time.time,
-        )
+        """A relay opening the session's one upstream connection.
+
+        Returns:
+            relay: Not yet started; its stats keep wall-clock time.
+        """
+        return _relay(self.source_url, self.user_agent, self.source_id, recording=self.recording)
 
     def worker(
         self,
@@ -329,6 +332,8 @@ class FastLiveSession(TranscodeSession):
     splice_low: NotRequired[str]
     # The new worker's media sequence number that continues it, once known.
     splice_point: NotRequired[int]
+    # A recording's connection dropped before its end, as logged once.
+    recording_cut_short: NotRequired[bool]
 
 
 class TranscodeResponse(TypedDict):
@@ -343,6 +348,9 @@ class TranscodeResponse(TypedDict):
     transcoded_duration: NotRequired[float]
     # This page load's id in a shared live session; sent back with health and stop.
     viewer_id: NotRequired[str]
+    # Whether the player may seek it: a VOD session restarts at any position; a live
+    # one, a recording's included, plays forward from its window.
+    seekable: bool
 
 
 class HealthResponse(TypedDict):
@@ -552,12 +560,9 @@ async def record_live(
         stream = viewing[0][1]["relay"]
     else:
         source_url = await asyncio.to_thread(_relay_url, url, source_id)
-        stream = Relay(
-            functools.partial(_open_source, source_url, get_user_agent(), source_id),
-            clock=time.time,
-        )
+        stream = _relay(source_url, get_user_agent(), source_id)
         await stream.start()
-    process: asyncio.subprocess.Process | None = None
+    process: asyncio.subprocess.Process | None = None  # pragma: no mutate[truthiness]
     try:
         sample = await _wait_for_keyframe(stream)
         received = stream.stats.bytes_received
@@ -587,8 +592,9 @@ async def record_live(
     recording = LiveRecording(process=process, relay=stream, loop=asyncio.get_running_loop())
     _recordings.add(recording)
     _spawn_background_task(_finish_recording(recording, subscription, pathlib.Path(directory)))
+    # A live session stops whatever its last access: it cannot resume.
     for session_id, _ in viewing:
-        await stop_session(session_id, force=True)
+        await stop_session(session_id)
     await stream.release()
     log.info(
         "Recording %s for %.0fs from %s",
@@ -1319,19 +1325,36 @@ def report_playback_health(
         return result
 
 
+def _relay(
+    source_url: str,
+    user_agent: str | None,
+    source_id: str,
+    *,
+    recording: bool = False,
+) -> Relay:
+    """A relay of the one upstream connection to ``source_url``, not yet started."""
+    # Wall-clock stats date the source: the first byte's time is its origin.
+    return Relay(
+        functools.partial(_open_source, source_url, user_agent, source_id, recording=recording),
+        clock=time.time,
+    )
+
+
 # The read timeout turns a silent upstream into a relay end the watchdog acts on;
 # panels relaying HLS deliver TS in segment-sized bursts up to ~10 s apart.
-# HLS is remuxed into one stream; an archive is paced to play as a broadcast does.
+# HLS is remuxed into one stream; a recording is paced to play as a broadcast does.
 def _open_source(
     url: str,
     user_agent: str | None,
     source_id: str,
     timeout_sec: int = 30,
-    archive_burst_sec: float = 10.0,
+    *,
+    recording: bool = False,
+    recording_burst_sec: float = 10.0,
 ) -> Readable:
     """Open a session's one upstream connection: MPEG-TS directly, else through a remuxer."""
-    if _is_archive_url(url):
-        cmd = source_command(url, user_agent, source_id, archive_burst_sec=archive_burst_sec)
+    if recording:
+        cmd = source_command(url, user_agent, source_id, recording_burst_sec=recording_burst_sec)
     elif is_hls_url(url):
         # Ffmpeg reads the first-listed variant of a master playlist; pick the best one.
         # Resolved per connection: redirect targets carry tokens that expire.
@@ -1573,9 +1596,7 @@ def _vod_command(
         audio_passthrough=session.get("audio_passthrough", False),
         input_args=proxy.ffmpeg_input_args(url, _session_source(session)),
         vod_read_burst_sec=(
-            _CUT_READ_AHEAD_SEC
-            if _vod_plan(session).encoding.detects_bars
-            else _SHOWN_READ_AHEAD_SEC
+            _CUT_READ_AHEAD_SEC if plan.encoding.detects_bars else _SHOWN_READ_AHEAD_SEC
         ),
         crop=session.get("crop"),
         subtitle_part=subtitle_part,
@@ -1696,7 +1717,8 @@ async def _do_start_transcode(
         "vod_plan": plan,
     }
     if crop is not None:
-        session["crop"] = crop
+        # Its detector's verdicts are compared with the shape the start cut.
+        session.update(crop=crop, picture=crop)
     try:
         _write_caption_master(
             output_dir,
@@ -1967,7 +1989,7 @@ def _persist_seek_offset(directory: pathlib.Path, position: float) -> None:
     try:
         # A plain tree, not _SessionInfo, so keys this version does not declare survive.
         data = json_loads(session_json.read_text())
-    except FileNotFoundError:  # Archives keep none.
+    except FileNotFoundError:  # Removed by a stop meanwhile.
         return
     except ValueError as error:
         log.warning("Failed to update %s: %s", session_json, error)
@@ -2283,8 +2305,13 @@ async def _check_fast_live_session(session_id: str, session: TranscodeSession) -
     now = time.monotonic()
 
     stream = session["relay"]
-    # An archive ends with its program; its workers then finish their playlists.
-    if stream.finished and stream.error is None and _is_archive_url(session["url"]):
+    # A recording's URL names its start: reconnecting would replay what was shown. It
+    # ends with its relay, early when the connection dropped; its workers then finish.
+    recording = session["plan"].recording
+    if recording and stream.finished:
+        if stream.error is not None and not session.get("recording_cut_short", False):
+            session["recording_cut_short"] = True
+            log.warning("Recording %s ended early: %s", session_id, stream.error)
         return
     input_alive = not stream.finished
     stale_after = session.get("watchdog_stale_after", 10)
@@ -2295,6 +2322,7 @@ async def _check_fast_live_session(session_id: str, session: TranscodeSession) -
     low_ready = bool(low_alive and ready_bitrate(session["dir"], playlist, max_age=stale_after))
 
     recovery, input_stalled = recovery.stalled("input", input_alive, input_ready, now)
+    input_stalled = input_stalled and not recording
     recovery, low_stalled = recovery.stalled("low", low_alive, low_ready, now)
     session["live_recovery"] = recovery
     if not (input_stalled or low_stalled):
@@ -2429,7 +2457,14 @@ async def _start_or_reuse(
         if error is not None:
             raise fastapi.HTTPException(status_code=429, detail=error)
 
-    if content_type == "live":
+    # A movie reopens at each seek and recut; one its server cannot seek would replay
+    # from its start, so it is read once, as a broadcast is.
+    movie_as_recording = (
+        content_type != "live"
+        and not is_hls_url(url)
+        and not await asyncio.to_thread(_seekable, url, source_id)
+    )
+    if content_type == "live" or movie_as_recording:
         return await _start_fast_live(
             url,
             username,
@@ -2439,6 +2474,7 @@ async def _start_or_reuse(
             is_disconnected=is_disconnected,
             audio_passthrough=audio_passthrough,
             min_segments=min_segments,
+            movie=movie_as_recording,
         )
 
     # A cached probe makes the start fast; if the source changed since, or the episode
@@ -2539,6 +2575,8 @@ async def _finish_recording(
     _recordings.discard(recording)
 
 
+# A ``movie`` (one its server cannot seek) and an archive play as recordings: their
+# files are read once, at the pace they play. A movie cuts as movies are set to.
 async def _start_fast_live(
     url: str,
     username: str,
@@ -2549,6 +2587,7 @@ async def _start_fast_live(
     is_disconnected: Callable[[], Awaitable[bool]] | None = None,
     audio_passthrough: bool = False,
     min_segments: int = 2,
+    movie: bool = False,
     watchdog_stale_floor_sec: float = 45.0,
 ) -> TranscodeResponse:
     """One upstream reader (the relay), one worker, one session/stream slot."""
@@ -2567,7 +2606,8 @@ async def _start_fast_live(
             bandwidth_saver=bandwidth_saver,
             audio_passthrough=audio_passthrough,
             dvr=settings["live_dvr_mins"] > 0,
-            bars=settings["bars_live"],
+            bars=settings["bars_vod" if movie else "bars_live"],
+            recording=movie or _is_archive_url(url),
         )
         session: FastLiveSession = {
             "dir": directory,
@@ -2771,6 +2811,9 @@ async def _launch_detector(
 ) -> None:
     """Follow the session's black bars in a process of its own."""
     path = pathlib.Path(session["dir"]) / "detector.ts"
+    # A live session and its relay's byte count when the sample was taken; a VOD
+    # session's detector reads no relay.
+    relay: tuple[FastLiveSession, int] | None = None
     for attempt in range(size_attempts):
         if attempt:
             await sleep(1.0)
@@ -2778,10 +2821,13 @@ async def _launch_detector(
             stream = session["relay"]
             history = stream.history()
             sample = keyframe_replay(history, earliest=True) or history
-            received = stream.stats.bytes_received
+            relay = session, stream.stats.bytes_received
         else:
-            sample, received = await asyncio.to_thread(_first_segment, session["dir"]), 0
-        await asyncio.to_thread(path.write_bytes, sample)
+            sample = await asyncio.to_thread(_first_segment, session["dir"])
+        try:
+            await asyncio.to_thread(path.write_bytes, sample)
+        except FileNotFoundError:  # A failed start removed the session's directory.
+            return
         source = await asyncio.to_thread(probe_segment, str(path))
         if source is not None and source.width and source.height:
             break
@@ -2792,31 +2838,22 @@ async def _launch_detector(
         detector_command(),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
     )
     if process.stdin is None:
         raise ValueError("Expected process.stdin is not None.")
     # A reconnected relay's detector keeps the picture found, which a cut channel's
     # worker already cuts.
-    tracker = session.get("crop_tracker")
-    if tracker is None or tracker.size != (source.width, source.height):
-        tracker = CropTracker(
-            width=source.width,
-            height=source.height,
-            aspect=source.aspect,
-            shapes=learned_shapes(
-                session["url"],
-                series_id=session.get("series_id"),
-                episode_id=session.get("episode_id"),
-            ),
-        )
+    tracker = _sized_tracker(session, source.width, source.height, source.aspect)
     with _transcode_lock:
         current = _transcode_sessions.get(session_id) is session
         if current:
             session["detector"] = process
             session["crop_tracker"] = tracker
-            if _is_fast_live(session):
-                stream = session["relay"]
-                session["detector_subscription"] = stream.subscribe(
+            if relay is not None:
+                live, received = relay
+                stream = live["relay"]
+                live["detector_subscription"] = stream.subscribe(
                     process.stdin,
                     replay=_since(stream, sample, received),
                 )
@@ -2824,10 +2861,33 @@ async def _launch_detector(
         # The session stopped while the detector launched.
         await _terminate_process(process)
         return
-    _spawn_background_task(_monitor_process(process, "bar detector", session_id))
     _spawn_background_task(_follow_detections(session_id, session, process, tracker))
     if not _is_fast_live(session):
         _spawn_background_task(_feed_segments(session_id, session, process))
+
+
+# Detections are measured in their frames: a stream changing frame size (a movie's intro,
+# an SD advertisement in an HD channel) gets a tracker of the new size.
+def _sized_tracker(
+    session: TranscodeSession,
+    width: int,
+    height: int,
+    aspect: float,
+) -> CropTracker:
+    """The session's tracker when it measures ``width`` x ``height`` frames, else a new one."""
+    tracker = session.get("crop_tracker")
+    if tracker is not None and tracker.size == (width, height):
+        return tracker
+    return CropTracker(
+        width=width,
+        height=height,
+        aspect=aspect,
+        shapes=learned_shapes(
+            session["url"],
+            series_id=session.get("series_id"),
+            episode_id=session.get("episode_id"),
+        ),
+    )
 
 
 def _first_segment(directory: str) -> bytes:
@@ -2885,19 +2945,37 @@ def _read_segment(path: pathlib.Path) -> bytes | None:
     return segment
 
 
+# Re-cut on a change.
+#
+# Its log shares its stdout (``detector_command``); its last lines explain an exit.
 async def _follow_detections(
     session_id: str,
     session: TranscodeSession,
     process: asyncio.subprocess.Process,
     tracker: CropTracker,
 ) -> None:
-    """Feed the detector's detections to ``tracker`` until it exits; re-cut on a change."""
+    """Feed the detector's detections to ``tracker`` until it exits."""
     if process.stdout is None:
         raise ValueError("Expected process.stdout is not None.")
     reader = DetectionReader()
+    recent: list[str] = []
     while line := await process.stdout.readline():
         if (detection := reader.feed(line)) is None:
+            if not line.startswith((b"lavfi.", b"frame:", b"[Parsed_")):
+                recent = (recent + [line.decode(errors="replace").rstrip()])[-10:]
             continue
+        if detection.width and (detection.width, detection.height) != tracker.size:
+            log.info(
+                "Session %s frames changed from %dx%d to %dx%d",
+                session_id,
+                *tracker.size,
+                detection.width,
+                detection.height,
+            )
+            tracker = _sized_tracker(session, detection.width, detection.height, detection.aspect)
+            with _transcode_lock:
+                if _transcode_sessions.get(session_id) is session:
+                    session["crop_tracker"] = tracker
         before = tracker.picture
         tracker.feed(detection)
         if tracker.picture != before:
@@ -2913,6 +2991,28 @@ async def _follow_detections(
                 _spawn_background_task(_recut(session_id, session))
         elif _vod_recut_due(session_id, session, tracker):
             _spawn_background_task(_recut_vod(session_id, session))
+    _spawn_background_task(_report_detector_exit(session_id, session, process, recent))
+
+
+async def _report_detector_exit(
+    session_id: str,
+    session: TranscodeSession,
+    process: asyncio.subprocess.Process,
+    recent: list[str],
+) -> None:
+    """Log a session's detector exiting: the session plays on, so only the log shows it."""
+    await process.wait()
+    with _transcode_lock:
+        current = (
+            _transcode_sessions.get(session_id) is session and session.get("detector") is process
+        )
+    if current:
+        log.warning(
+            "Bar detector exited for %s (code %s): %s",
+            session_id,
+            process.returncode,
+            " | ".join(recent) or "no output",
+        )
 
 
 def _vod_recut_due(session_id: str, session: TranscodeSession, tracker: CropTracker) -> bool:
@@ -2921,6 +3021,9 @@ def _vod_recut_due(session_id: str, session: TranscodeSession, tracker: CropTrac
         if (
             _transcode_sessions.get(session_id) is not session
             or session.get("recutting", False)
+            # Only measured bars move a cut: a shape standing in for a dark scene's
+            # tells nothing the start's learned shape did not.
+            or not tracker.settled
             or tracker.picture == session.get("picture", CropBox())
         ):
             return False
@@ -3285,6 +3388,26 @@ def _is_fast_live(session: TranscodeSession) -> TypeGuard[FastLiveSession]:
     return "live_recovery" in session
 
 
+# An unreachable server counts as seekable: the movie's own start reports it.
+def _seekable(url: str, source_id: str, *, timeout_sec: int = 10) -> bool:
+    """Whether ffmpeg can open a file ``url`` at a position: its server serves byte ranges."""
+    try:
+        with safe_urlopen(
+            url,
+            timeout_sec,
+            get_user_agent(),
+            {
+                "Range": (  # pragma: no mutate[case-insensitive]
+                    "bytes=0-0"
+                ),
+            },
+            allow_address=proxy.address_rule(url, source_id),
+        ) as response:
+            return response.status == 206
+    except OSError:
+        return True
+
+
 def _is_archive_url(url: str) -> bool:
     return "/timeshift/" in parse.urlsplit(url).path
 
@@ -3309,6 +3432,7 @@ async def _launch_ffmpeg(
     *,
     stdin: int = asyncio.subprocess.DEVNULL,
     stdout: int = asyncio.subprocess.DEVNULL,
+    stderr: int = asyncio.subprocess.PIPE,
 ) -> asyncio.subprocess.Process:
     """Launch ffmpeg; a caller cancelled mid-launch still terminates the process."""
     launch = asyncio.create_task(
@@ -3316,7 +3440,7 @@ async def _launch_ffmpeg(
             *cmd,
             stdin=stdin,
             stdout=stdout,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=stderr,
             env=proxy.ffmpeg_env(),
         ),
     )
@@ -3557,6 +3681,7 @@ def _build_session_response(session_id: str, session: TranscodeSession) -> Trans
         "duration": session.get("duration", 0),
         "seek_offset": session.get("seek_offset", 0),
         "transcoded_duration": _calc_hls_duration(playlist_path),
+        "seekable": True,
     }
     caption_playlist = _caption_playlist_url(session_id, session["dir"], subtitles)
     if caption_playlist is not None:
@@ -3601,6 +3726,7 @@ def _adaptive_session_response(
         "subtitles": [],
         "duration": 0,
         "seek_offset": 0,
+        "seekable": False,
     }
     if closed_captions:
         response["caption_playlist"] = _fast_playlist_url(
@@ -3704,7 +3830,8 @@ def _vod_encoding(settings: ServerSettings) -> _VodEncoding:
 def _keep_learned(session: TranscodeSession) -> None:
     """Save what an ending session learned for later ones of its stream and its host."""
     _remember_shapes(session)
-    if _is_fast_live(session):
+    # A recording is paced by its own remuxer: its gaps are not its host's.
+    if _is_fast_live(session) and not session["plan"].recording:
         # Later sessions from this host buffer past the bursts this one saw.
         host = parse.urlsplit(session["plan"].source_url).netloc
         stats = session["relay"].stats

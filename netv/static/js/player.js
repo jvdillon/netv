@@ -41,6 +41,9 @@
   let activeTrackStates = null;
   let progressPollTimerId = null;
   let lastSavedPosition = 0;
+  // Whether the server's session restarts at a position (its start response says): a
+  // movie its server cannot seek plays as a recording, forward from its start.
+  let seekable = true;
   let savePositionTimeout = null;
   let autoMutedByPolicy = false;
   const transcodeSession = new window.NetvPlayback.TranscodeSession(
@@ -619,7 +622,7 @@
   function savePosition() {
     if (castController?.active) return;
     const actualTime = video.currentTime + seekOffset;
-    if (!cfg.isVod || cfg.catchup || actualTime < 5) return;
+    if (!cfg.isVod || cfg.catchup || !seekable || actualTime < 5) return;
     if (video.currentTime < 1 && seekOffset > 0) return;
     if (Math.abs(actualTime - lastSavedPosition) < 5) return;
     lastSavedPosition = actualTime;
@@ -654,7 +657,7 @@
   // with another viewer plays where it is, and is sought to the position.
   function restorePosition() {
     const saved = resumePosition();
-    if (saved) seekVod(saved);
+    if (saved && seekable) seekVod(saved);
   }
 
   function setupPositionTracking() {
@@ -1197,7 +1200,7 @@
       seekCatchup(cfg.catchupStart + targetTime);
       return true;
     }
-    if (!transcodeSessionId || seekInProgress) return false;
+    if (!transcodeSessionId || seekInProgress || !seekable) return false;
     seekInProgress = true;
     showLoading();
     error.classList.add("hidden");
@@ -1260,8 +1263,9 @@
       seekOffset = data.seek_offset || 0;
       transcodedDuration = data.transcoded_duration || 0;
       currentSubtitles = data.subtitles || null;
+      seekable = cfg.catchup || data.seekable !== false;
       if (cfg.isVod) {
-        document.getElementById("menu-jump")?.classList.remove("hidden");
+        if (seekable) document.getElementById("menu-jump")?.classList.remove("hidden");
         document.getElementById("progress-container")?.classList.remove("hidden");
         const duration = timelineDuration();
         if (duration > 0) {

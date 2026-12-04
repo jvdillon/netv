@@ -84,27 +84,28 @@ def source_command(
     user_agent: str | None,
     source_id: str,
     *,
-    archive_burst_sec: float | None = None,
+    recording_burst_sec: float | None = None,
 ) -> list[str]:
     """Remux a source into the single MPEG-TS byte stream the relay reads.
 
     Args:
-        url: HLS media playlist URL, or an archive's URL.
+        url: HLS media playlist URL, or a recording's URL.
         user_agent: User-Agent for upstream requests, or None for ffmpeg's.
         source_id: The configured source that listed it; "" for none.
-        archive_burst_sec: For an archive, the seconds sent at once before the rest
-            follows at real time, as a broadcast does; None for HLS.
+        recording_burst_sec: For a recording (an archive, or a file that cannot
+            seek), the seconds sent at once before the rest follows at real time, as
+            a broadcast does; None for HLS.
 
     Returns:
         cmd: FFmpeg arguments writing MPEG-TS to stdout.
     """
-    if archive_burst_sec is None:
+    if recording_burst_sec is None:
         # Providers often serve segments without media extensions.
         demuxer = ["-f", "hls", "-extension_picky", "0"]
     else:
-        # An archive arrives many times faster than it plays: unpaced, the live window
+        # A recording arrives many times faster than it plays: unpaced, the live window
         # would slide past its viewer.
-        demuxer = ["-readrate", "1", "-readrate_initial_burst", f"{archive_burst_sec:g}"]
+        demuxer = ["-readrate", "1", "-readrate_initial_burst", f"{recording_burst_sec:g}"]
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -240,18 +241,22 @@ def detector_command() -> list[str]:
 
     It runs beside the session's worker: a detection output inside the GPU encoder
     stalled it. Decoding only keyframes in software costs 0.5% of a core for 1080i
-    MPEG-2, against 8.5% for every frame.
+    MPEG-2, against 8.5% for every frame. Its log goes to stdout with the detections
+    (``DetectionReader``): each keyframe's showinfo line gives the frame size its crop is
+    measured in, since a stream can change size mid-file.
 
     Returns:
-        cmd: FFmpeg arguments.
+        cmd: FFmpeg arguments; run with stderr merged into stdout.
     """
     return [
         "ffmpeg",
         # Detections keep the stream's timestamps, so each change is timed as played.
         "-copyts",
         "-hide_banner",
+        "-nostats",
+        # Showinfo logs at info.
         "-loglevel",
-        "error",
+        "info",
         # Detection starts 0.3 s into the stream rather than after 5 s of analysis.
         "-analyzeduration",
         "300000",
@@ -271,6 +276,7 @@ def detector_command() -> list[str]:
         # opened when stdout is a socket, as uvloop's are. SD broadcasts carry
         # closed-caption data (line 21) as bright dashes on the top two lines; the top
         # hundredth is blacked out too, thinner than the tracker's jitter_pixels.
+        "showinfo=checksum=0,"
         "drawbox=x=0:y=0:w=iw:h=ih/100:c=black:t=fill,"
         "drawbox=x=0:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
         "drawbox=x=iw*4/5:y=0:w=iw/5:h=ih/5:c=black:t=fill,"
@@ -731,6 +737,9 @@ def splice_playlists(low: str, up: str, up_from: int | None, *, list_size: int) 
         lines.append(f"#EXT-X-DISCONTINUITY-SEQUENCE:{rolled}")
     for _, tags, uri in kept:
         lines += [*tags, uri]
+    # A recording's worker ends its playlist with its file; players stop there.
+    if re.search(r"^#EXT-X-ENDLIST$", up, re.MULTILINE):
+        lines.append("#EXT-X-ENDLIST")
     return "\n".join(lines) + "\n"
 
 
