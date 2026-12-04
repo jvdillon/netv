@@ -230,6 +230,8 @@ class _FastLivePlan:
     bandwidth_saver: bool
     # Whether the client can play Dolby audio, not whether this source has it.
     audio_passthrough: bool
+    # The viewer's preferred audio language; "" plays the source's default track.
+    audio_lang: str
     dvr: bool
     # "cut" runs a bar detector and re-encodes at each new picture; "show" keeps the frame.
     bars: BarsMode
@@ -332,6 +334,9 @@ class FastLiveSession(TranscodeSession):
     splice_low: NotRequired[str]
     # The new worker's media sequence number that continues it, once known.
     splice_point: NotRequired[int]
+    # Until a client is served: the first worker's keyframe replay and the relay's byte
+    # count when it was taken, from which a cut worker replaces it whole.
+    opening: NotRequired[tuple[bytes, int]]
     # A recording's connection dropped before its end, as logged once.
     recording_cut_short: NotRequired[bool]
 
@@ -2069,6 +2074,45 @@ async def _wait_for_fresh_fast_playlist(
     return False
 
 
+# Players start at a fresh playlist's head, so a cut spliced after the first worker's
+# output would play its seconds of bars; a cut under way before any client is served
+# replaces that worker whole (``_switch_worker``), and the session waits for it.
+async def _wait_until_servable(
+    session_id: str,
+    session: FastLiveSession,
+    *,
+    minimum_segments: int,
+    minimum_seconds: float,
+    is_disconnected: Callable[[], Awaitable[bool]] | None,
+    poll_interval_sec: float = 0.05,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+) -> bool:
+    """Wait until the session's current worker is ready and no cut of it is under way."""
+    while True:
+        with _transcode_lock:
+            _require_current(session_id, session)
+            process, name = session["process"], playlist_file(session)
+        if process is None:
+            raise ValueError("Expected process is not None.")
+        ready = await _wait_for_fresh_fast_playlist(
+            session["dir"],
+            name,
+            process,
+            None,
+            minimum_segments=minimum_segments,
+            minimum_seconds=minimum_seconds,
+            is_disconnected=is_disconnected,
+        )
+        with _transcode_lock:
+            replaced = session["process"] is not process
+            if not (replaced or ready):
+                return False
+            if not replaced and "pipeline" not in session["live_recovery"].pending:
+                session.pop("opening", None)
+                return True
+        await sleep(poll_interval_sec)
+
+
 async def _monitor_process(
     process: asyncio.subprocess.Process,
     role: str,
@@ -2605,6 +2649,7 @@ async def _start_fast_live(
             deinterlace=deinterlace,
             bandwidth_saver=bandwidth_saver,
             audio_passthrough=audio_passthrough,
+            audio_lang=_audio_lang(username),
             dvr=settings["live_dvr_mins"] > 0,
             bars=settings["bars_vod" if movie else "bars_live"],
             recording=movie or _is_archive_url(url),
@@ -2658,25 +2703,23 @@ async def _start_fast_live(
             first_byte_at - started,
             time.time() - started,
         )
-        if not await _wait_for_fresh_fast_playlist(
-            directory,
-            "low.m3u8",
-            process,
-            None,
+        if not await _wait_until_servable(
+            session_id,
+            session,
             minimum_segments=min_segments,
             minimum_seconds=burst_gap,
             is_disconnected=is_disconnected,
         ):
             log.error(
-                "Fast-start session %s failed waiting for low.m3u8 after %.2fs "
-                "(exit=%s, upstream=%s)",
+                "Fast-start session %s failed waiting for %s after %.2fs (exit=%s, upstream=%s)",
                 session_id,
+                playlist_file(session),
                 time.time() - started,
-                process.returncode,
+                (session["process"] or process).returncode,
                 session["relay"].error or "open",
             )
             raise fastapi.HTTPException(500, "Fast-start stream failed to become ready")
-        content = (pathlib.Path(directory) / "low.m3u8").read_text()
+        content = (pathlib.Path(directory) / playlist_file(session)).read_text()
         # Clients hold two of the longest waits for new output: a segment, or a burst gap.
         reserve, playback_buffer = live_buffer_durations(
             [burst_gap, *(duration for _, duration in segment_durations(content))],
@@ -2694,6 +2737,9 @@ async def _start_fast_live(
             playback_buffer,
         )
         _publish_fast_master(session)
+        source = session.get("audio_info")
+        if plan.upscales(source):
+            _spawn_background_task(_upgrade_to_upscale(session_id, session, source))
         return _adaptive_session_response(session_id)
     except BaseException:
         await stop_session(session_id, force=True)
@@ -2723,7 +2769,7 @@ async def _launch_worker(
     captions = asyncio.ensure_future(asyncio.to_thread(probe_closed_captions, str(path)))
     source = await asyncio.to_thread(probe_segment, str(path))
     remember_probe(session["url"], source)
-    source = _user_audio(source, session.get("username", ""))
+    source = with_audio_language(source, plan.audio_lang)
     if fresh_relay:
         history = stream.history()
         origin_time = stream.stats.first_byte_at or time.time()
@@ -2756,6 +2802,8 @@ async def _launch_worker(
                 process.stdin,
                 replay=_since(stream, sample, received),
             )
+            if previous_segments is None:
+                session["opening"] = sample, received
             _set_crop(session, crop)
             session["audio_info"] = source
             session["audio_passthrough"] = uses_audio_passthrough(source, plan.audio_passthrough)
@@ -2764,8 +2812,6 @@ async def _launch_worker(
         # Each relay gets a detector: a reconnect's new relay ends the old one's input.
         if fresh_relay and plan.bars != "show":
             _spawn_background_task(_launch_detector(session_id, session))
-        if previous_segments is None and plan.upscales(source):
-            _spawn_background_task(_upgrade_to_upscale(session_id, session, source))
         closed_captions = await captions
         with _transcode_lock:
             _require_current(session_id, session)
@@ -3181,7 +3227,8 @@ async def _upgrade_to_upscale(
 # The new worker starts at the relay's last keyframe, which can be seconds past where
 # the old one's output has got to; a switch waits until the two overlap, so the old
 # playlist ends where a new segment starts, on the shared keyframe grid.
-# Serve its playlist from where the old ends.
+# Serve its playlist from where the old ends. Before any client is served, the new
+# worker starts at the old one's keyframe instead and its playlist replaces the old.
 async def _switch_worker(
     session_id: str,
     session: FastLiveSession,
@@ -3193,9 +3240,11 @@ async def _switch_worker(
     stream = session["relay"]
     directory = session["dir"]
     history = stream.history()
-    replay, received = keyframe_replay(history) or history, stream.stats.bytes_received
+    with _transcode_lock:
+        opening = session.get("opening")
+        output = _new_output(session, rendition)
+    replay, received = opening or (keyframe_replay(history) or history, stream.stats.bytes_received)
     crop, cut_from = _cut(session, source)
-    output = _new_output(directory, rendition)
     cmd, role = session["plan"].worker(
         directory,
         cut_from,
@@ -3217,7 +3266,12 @@ async def _switch_worker(
         if not await _wait_for_fresh_fast_playlist(directory, f"{output}.m3u8", process, None):
             return False
         published = time.monotonic()
-        if not await _caught_up(directory, playlist_file(session), f"{output}.m3u8", process):
+        if opening is None and not await _caught_up(
+            directory,
+            playlist_file(session),
+            f"{output}.m3u8",
+            process,
+        ):
             return False
         # Where a switch's seconds go, for the bars shown until it lands.
         log.info(
@@ -3230,7 +3284,7 @@ async def _switch_worker(
         )
         # Snapshot what clients are served before stopping the old worker: a stopped
         # worker flushes a short last segment, and published sequence numbers stay fixed.
-        served = _served_playlist(session)
+        served = None if opening else _served_playlist(session)
         with _transcode_lock:
             _require_current(session_id, session)
             old_process, old_subscription = session["process"], session.get("subscription")
@@ -3240,9 +3294,10 @@ async def _switch_worker(
                 rendition=rendition,
                 retired=[*session.get("retired", []), session.get("output", "low")],
                 output=output,
-                splice_low=served,
                 playlist_generation=session.get("playlist_generation", 0) + 1,
             )
+            if served is not None:
+                session["splice_low"] = served
             session.pop("splice_point", None)
             _set_crop(session, crop)
         switched = True
@@ -3257,10 +3312,15 @@ async def _switch_worker(
             await _terminate_process(process)
 
 
-def _new_output(directory: str, rendition: Rendition) -> str:
-    """A playlist name no worker of the session wrote: the rendition's, then numbered."""
+def _new_output(session: FastLiveSession, rendition: Rendition) -> str:
+    """A playlist name no worker of the session wrote or holds: the rendition's, then numbered."""
+    taken = {session.get("output", "low"), *session.get("retired", [])}
     names = (f"{rendition}{n or ''}" for n in itertools.count())
-    return next(name for name in names if not (pathlib.Path(directory) / f"{name}.m3u8").exists())
+    return next(
+        name
+        for name in names
+        if name not in taken and not (pathlib.Path(session["dir"]) / f"{name}.m3u8").exists()
+    )
 
 
 async def _caught_up(

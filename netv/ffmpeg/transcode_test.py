@@ -328,6 +328,7 @@ def _plan(
         deinterlace=deinterlace,
         bandwidth_saver=False,
         audio_passthrough=False,
+        audio_lang="",
         dvr=dvr,
         bars=bars,
     )
@@ -4549,11 +4550,12 @@ async def test_startup_switches_to_the_ai_upscale_rendition_once_it_caught_up(
     (plain,) = env.launcher.launches
     assert plain.command[-1].endswith("/low.m3u8")
     assert not _upscales(plain.command)
+    # Started once served: before, a cut replaces the plain worker whole.
     assert _coroutine_names(upscaler) == [
         "_monitor_process",
         "_launch_detector",
-        "_upgrade_to_upscale",
         "_watch_fast_live",
+        "_upgrade_to_upscale",
     ]
     plain_subscription = session.get("subscription")
     assert plain_subscription is not None
@@ -4823,18 +4825,22 @@ async def test_ai_upscale_stops_when_the_session_ends_first(
     upscaler: BackgroundTasks,
     caplog: pytest.LogCaptureFixture,
 ):
-    def plain_only(command: list[str]) -> None:
-        if command[-1].endswith("/low.m3u8"):
-            _ffmpeg_output(command)
+    launching, stopped = asyncio.Event(), asyncio.Event()
 
-    env.launcher.on_launch = plain_only
+    async def upscaled_after_shutdown(command: list[str]) -> None:
+        if not command[-1].endswith("/low.m3u8"):
+            launching.set()
+            await stopped.wait()
+        _ffmpeg_output(command)
+
+    env.launcher.on_launch = upscaled_after_shutdown
     result = await transcode._start_fast_live("http://live", "alice", "src", True)
     with caplog.at_level(logging.INFO, logger="netv.ffmpeg.transcode"):
         upgrade = asyncio.create_task(_upgrade_task(upscaler).run())
-        await until(lambda: len(env.launcher.launches) == 2)
+        await launching.wait()
         # Shutdown drops the session but leaves its directory, so the worker catches up.
         await transcode.shutdown()
-        _ffmpeg_output(env.launcher.commands[1])
+        stopped.set()
         await upgrade
     up = env.launcher.processes[1]
     assert up.signals == ["TERM"]
@@ -7318,6 +7324,117 @@ async def test_a_cut_channel_re_encodes_whenever_its_picture_changes(
     assert session.get("retired") == ["low", "low1"]
     assert session.get("playlist_generation") == 2
     assert "Fast-start session live cut its picture to the whole frame" in caplog.messages
+
+
+@pytest.mark.asyncio
+async def test_a_picture_found_before_the_session_is_served_replaces_its_worker(
+    env: _Env,
+    fast_env: BackgroundTasks,
+):
+    """No client holds a segment yet, so none need play bars until a splice.
+
+    The cut worker encodes from the plain worker's keyframe and its playlist replaces the
+    plain one whole; the start answers once it is ready, though the plain one was first.
+    """
+    env.launcher.on_launch = None
+    start = asyncio.create_task(transcode._start_fast_live("http://live", "alice", "src", True))
+    await until(lambda: any("subscription" in session for session in env.sessions.values()))
+    [(session_id, session)] = env.sessions.items()
+    assert transcode._is_fast_live(session)
+    plain = session["process"]
+    tracker = CropTracker(width=1920, height=1080)
+    session["crop_tracker"] = tracker
+    detector = FakeProcess(exit_code=None, stdout=_detector_output(*[_SCOPE_PIXELS] * 3))
+    await transcode._follow_detections(session_id, session, _proc(detector), tracker)
+    recut = asyncio.create_task(_tasks(fast_env, "_recut")[0].run())
+    await until(lambda: len(env.launcher.launches) == 2)
+    _, cut = env.launcher.launches
+    assert "crop=1920:800:0:140," in _option(cut.command, "-vf")
+    await cut.process.stdin.wait_for(len(ts_source()))
+    assert bytes(cut.process.stdin.written) == ts_source()
+    # The plain worker is ready first; the start waits for the cut one.
+    _ffmpeg_output(env.launcher.commands[0])
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not start.done()
+    _media_playlist(
+        pathlib.Path(cut.command[-1]),
+        ["low1_000000.ts", "low1_000001.ts"],
+        duration=4.0,
+    )
+    await recut
+    result = await start
+    assert result["session_id"] == session_id
+    assert session["process"] is cut.process
+    assert plain is not None
+    assert plain.returncode == -15
+    assert session.get("output") == "low1"
+    assert "splice_low" not in session
+    assert "opening" not in session
+    directory = pathlib.Path(session["dir"])
+    assert transcode.live_playlist(session_id) == (directory / "low1.m3u8").read_text()
+    await transcode.stop_session(session_id, force=True)
+
+
+def test_a_new_worker_takes_a_name_no_worker_of_the_session_wrote_or_holds(tmp_path: pathlib.Path):
+    """A worker not yet publishing has no playlist on disk, but its name is taken."""
+    session = _fast_session(tmp_path)
+    assert transcode._new_output(session, "low") == "low1"
+    session.update(output="low2", retired=["low1"])
+    assert transcode._new_output(session, "low") == "low"
+    session["retired"] = ["low", "low1"]
+    (tmp_path / "low3.m3u8").write_text("")
+    assert transcode._new_output(session, "low") == "low4"
+    assert transcode._new_output(session, "up") == "up"
+
+
+@pytest.mark.asyncio
+async def test_a_start_is_served_by_the_worker_that_replaced_the_first(
+    env: _Env,
+    tmp_path: pathlib.Path,
+):
+    """A cut that stopped the first worker before it was ready serves the start instead."""
+    first = FakeProcess(exit_code=None)
+    session = _fast_session(tmp_path, first)
+    env.sessions["live"] = session
+
+    async def servable() -> bool:
+        return await transcode._wait_until_servable(
+            "live",
+            session,
+            minimum_segments=2,
+            minimum_seconds=6.0,
+            is_disconnected=None,
+        )
+
+    waiting = asyncio.create_task(servable())
+    await until(lambda: env.clock.sleeps)
+    cut = FakeProcess(exit_code=None)
+    session.update(process=cut, output="low1")
+    await transcode._terminate_process(first)
+    # Two segments are not the six seconds that bridge this source's bursts.
+    _media_playlist(tmp_path / "low1.m3u8", ["low1_0.ts", "low1_1.ts"], duration=2.0)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not waiting.done()
+    _media_playlist(tmp_path / "low1.m3u8", ["low1_0.ts", "low1_1.ts", "low1_2.ts"], duration=2.0)
+    assert await waiting
+    # A ready worker waits while a cut of it is under way.
+    held, _ = session["live_recovery"].hold("pipeline")
+    session["live_recovery"] = held
+    env.clock.sleeps.clear()
+    waiting = asyncio.create_task(servable())
+    await until(lambda: len(env.clock.sleeps) > 2)
+    assert not waiting.done()
+    session["live_recovery"] = held.finish_restart("pipeline")
+    assert await waiting
+    assert set(env.clock.sleeps) == {0.05}
+    # A first worker that exits unreplaced fails the start.
+    session["process"] = FakeProcess(exited=True)
+    assert not await servable()
+    session["process"] = None
+    with pytest.raises(ValueError, match=r"^Expected process is not None\.$"):
+        await servable()
 
 
 def test_a_stopped_worker_s_segments_go_once_no_longer_served(

@@ -71,6 +71,7 @@ from netv.xtream import XtreamClient
                 deinterlace=False,
                 bandwidth_saver=False,
                 audio_passthrough=False,
+                audio_lang="",
                 dvr=False,
                 bars="show",
             ),

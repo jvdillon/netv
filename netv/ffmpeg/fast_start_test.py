@@ -919,6 +919,7 @@ def fast_session(
         deinterlace=False,
         bandwidth_saver=bandwidth_saver,
         audio_passthrough=False,
+        audio_lang="",
         dvr=False,
         bars="show",
     )
