@@ -3213,11 +3213,21 @@ async def _switch_worker(
             raise ValueError("Expected process.stdin is not None.")
         subscription = stream.subscribe(process.stdin, replay=_since(stream, replay, received))
         _spawn_background_task(_monitor_process(process, role, session_id))
-        if not (
-            await _wait_for_fresh_fast_playlist(directory, f"{output}.m3u8", process, None)
-            and await _caught_up(directory, playlist_file(session), f"{output}.m3u8", process)
-        ):
+        launched = time.monotonic()
+        if not await _wait_for_fresh_fast_playlist(directory, f"{output}.m3u8", process, None):
             return False
+        published = time.monotonic()
+        if not await _caught_up(directory, playlist_file(session), f"{output}.m3u8", process):
+            return False
+        # Where a switch's seconds go, for the bars shown until it lands.
+        log.info(
+            "Fast-start session %s %s %s published after %.1fs, overlapped after %.1fs more",  # pragma: no mutate[diagnostic-text]
+            session_id,
+            role,
+            output,
+            published - launched,
+            time.monotonic() - published,
+        )
         # Snapshot what clients are served before stopping the old worker: a stopped
         # worker flushes a short last segment, and published sequence numbers stay fixed.
         served = _served_playlist(session)

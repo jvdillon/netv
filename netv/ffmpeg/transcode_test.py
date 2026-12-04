@@ -7299,6 +7299,11 @@ async def test_a_cut_channel_re_encodes_whenever_its_picture_changes(
     assert session.get("crop") == _SCOPE_CROP
     assert session["live_recovery"].pending == frozenset()
     assert f"Fast-start session live cut its picture to {_SCOPE_CROP}" in caplog.messages
+    # Where the switch's seconds went: none, on a clock that only sleeps move.
+    assert (
+        "Fast-start session live encoder low1 published after 0.0s, overlapped after 0.0s more"
+        in caplog.messages
+    )
     # Bars seen again are left alone; the whole frame returning is re-encoded whole.
     await _detect(session, *[_SCOPE_PIXELS] * 2, start=3)
     assert len(_tasks(tasks, "_recut")) == 1
