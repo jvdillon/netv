@@ -372,6 +372,15 @@ def test_egress_survives_a_client_that_resets_its_tunnel(egress: proxy.Egress):
     assert _ask(egress, lan=True, request=request, then=b"\r\n\r\n").endswith(b"ok")
 
 
+def test_splice_stops_when_a_side_can_no_longer_be_written():
+    client, client_peer = socket.socketpair()
+    upstream, upstream_peer = socket.socketpair()
+    with client, client_peer, upstream, upstream_peer:
+        client.shutdown(socket.SHUT_WR)
+        upstream_peer.sendall(b"data")
+        proxy._splice(client, upstream)
+
+
 def test_the_process_starts_one_egress_on_first_use():
     proxy.egress.cache_clear()
     try:
