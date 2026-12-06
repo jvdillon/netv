@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Final
 
 import logging
@@ -361,6 +362,7 @@ def build_hls_ffmpeg_cmd(
         ),
         allow_upscale=allow_upscale,
         crop=crop_pixels,
+        pixel_aspect=probed.pixel_aspect if probed else None,
     )
     audio_args = _build_audio_args(copy_audio=copy_audio, audio=probed)
     sr_applied = any("dnn_processing=" in arg for arg in video_post)
@@ -700,6 +702,7 @@ def _build_video_args(
     allow_upscale: bool = True,
     sr_filter_threads: int = 4,
     crop: tuple[int, int, int, int] | None = None,
+    pixel_aspect: Fraction | None = None,
 ) -> tuple[list[str], list[str]]:
     """Build video args, cutting ``crop`` (width, height, x, y) from each frame."""
     if copy_video:
@@ -973,9 +976,12 @@ def _build_video_args(
     # Film with pulldown decodes slower than the stream's rate; left to the muxer,
     # the missing frames are duplicated with their CEA-608 bytes, garbling captions.
     # The fps filter fills them and re-paces the caption data.
+    # No filter here changes a pixel's shape, but some builds' scale_cuda size a CUDA
+    # crop's pixels from the uncropped frame; the source's shape is pinned.
+    pin = "" if pixel_aspect is None else f",setsar={pixel_aspect}"
     post = [
         "-vf",
-        f"fps=source_fps,{cpu_crop}{vf}",
+        f"fps=source_fps,{cpu_crop}{vf}{pin}",
         "-c:v",
         encoder,
         *lead,

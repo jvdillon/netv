@@ -1,5 +1,6 @@
 """Tests for ffmpeg command building."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import json
@@ -2438,6 +2439,37 @@ def _vf(cmd: list[str]) -> str:
     return cmd[cmd.index("-vf") + 1] if "-vf" in cmd else ""
 
 
+@pytest.mark.parametrize(
+    ("part", "offset", "names", "shift"),
+    [
+        (None, 0.0, ["/o/sub0.vtt", "/o/sub0.m3u8"], []),
+        # A continuing ffmpeg writes its own part, shifted to the movie's time.
+        (12, 6.5, ["/o/sub0-12.vtt", "/o/sub0-12.m3u8"], ["6.5", "6.5"]),
+    ],
+)
+def test_a_vod_subtitle_part_is_named_and_shifted(
+    part: int | None,
+    offset: float,
+    names: list[str],
+    shift: list[str],
+):
+    cmd = build_hls_ffmpeg_cmd(
+        "input",
+        "software",
+        "/o",
+        True,
+        media_info=_letterboxed(crop=None),
+        subtitles=[SubtitleStream(index=4, lang="eng", name="English")],
+        subtitle_part=part,
+        subtitle_offset=offset,
+        input_args=(),
+        max_resolution="1080p",
+        rate="high",
+    )
+    assert [arg for arg in cmd if arg.startswith("/o/sub0") and "%" not in arg] == names
+    assert [cmd[n + 1] for n, arg in enumerate(cmd) if arg == "-output_ts_offset"] == shift
+
+
 class TestEncoderCrop:
     def test_needs_a_box_and_a_frame_size(self):
         assert encoder_crop(_letterboxed()) == SCOPE
@@ -2475,10 +2507,16 @@ class TestCrop:
 
     @pytest.mark.parametrize(
         "media",
-        [None, MediaInfo(video_codec="h264", audio_codec="", pix_fmt="")],
+        [
+            None,
+            MediaInfo(video_codec="h264", audio_codec="", pix_fmt=""),
+            # Either side missing is no frame size.
+            MediaInfo(video_codec="h264", audio_codec="", pix_fmt="", width=1920),
+            MediaInfo(video_codec="h264", audio_codec="", pix_fmt="", height=1080),
+        ],
     )
     def test_a_crop_needs_the_frame_size(self, media: MediaInfo | None):
-        with pytest.raises(ValueError, match="frame size"):
+        with pytest.raises(ValueError, match=r"^Cropping needs the source's frame size\.$"):
             build_hls_ffmpeg_cmd(
                 "input",
                 "software",
@@ -2518,9 +2556,12 @@ class TestCrop:
         )
 
     def test_interlaced_crops_keep_whole_field_pairs(self):
-        media = _letterboxed(crop=None, interlaced=True)
-        cmd = _cropped(media, crop=CropBox(top=0.125, height=0.75))
-        assert _vf(cmd).startswith("fps=source_fps,crop=1920:808:0:136,yadif=0:-1:1,")
+        """MGM+'s 2.36:1: 138 rows of bar cut whole field pairs at 140; a progressive frame at 138."""
+        mgm = CropBox(top=0.1269, height=0.7463)
+        cmd = _cropped(_letterboxed(crop=None, interlaced=True), crop=mgm)
+        assert _vf(cmd).startswith("fps=source_fps,crop=1920:800:0:140,yadif=0:-1:1,")
+        cmd = _cropped(_letterboxed(crop=None), crop=mgm)
+        assert _vf(cmd).startswith("fps=source_fps,crop=1920:804:0:138,")
 
     @pytest.mark.parametrize(
         ("max_resolution", "size"),
@@ -2543,6 +2584,25 @@ class TestCrop:
         assert _vf(cmd) == (
             f"fps=source_fps,yadif_cuda=0:-1:1,crop=1920:800:0:140,scale_cuda={size}:format=nv12"
         )
+
+    def test_a_cut_picture_keeps_the_source_s_pixel_shape(self, fake_run: FakeRun):
+        """Some ffmpeg builds size a CUDA crop's pixels from the uncropped frame.
+
+        Ubuntu's 8.0.1 marks a 1920x800 cut of a 16:9 frame 20:27, so players stretch it
+        back to 16:9; every transcode pins the shape its source's pixels have.
+        """
+        _gpu(fake_run)
+        hd = replace(_letterboxed(video_codec="h264"), display_aspect=16 / 9)
+        assert _vf(_cropped(hd, hw="nvenc+software")).endswith(
+            "crop=1920:800:0:140,scale_cuda=1920:800:format=nv12,setsar=1",
+        )
+        # PAL shown 4:3 has pixels 16:15, cut or not.
+        pal = replace(_letterboxed(crop=None, width=720, height=576), display_aspect=4 / 3)
+        assert _vf(_cropped(pal, crop=CropBox(top=0.125, height=0.75))).endswith(",setsar=16/15")
+        assert _vf(_cropped(pal, crop=None)).endswith(",setsar=16/15")
+
+    def test_an_unprobed_pixel_shape_is_left_as_ffmpeg_finds_it(self):
+        assert "setsar" not in _vf(_cropped())
 
     @pytest.mark.parametrize(
         ("hw", "scale"),
@@ -2597,6 +2657,11 @@ class TestCropUpscale:
             "fps=source_fps,scale=960:720,pad=1280:720:160:0,format=rgb24,"
             f"hwupload,dnn_processing=dnn_backend=tensorrt:model={engine},"
             "crop=1920:1440:320:0,scale_cuda=w=1440:h=1080"
+        )
+        # Its pixels stay square however the build sizes the padding's cut.
+        shown = replace(media, display_aspect=4 / 3)
+        assert _vf(_cropped(shown, hw="nvenc+software", crop=None)).endswith(
+            "scale_cuda=w=1440:h=1080,setsar=1",
         )
 
     def test_a_16_9_frame_keeps_the_engine_s_own_frame(

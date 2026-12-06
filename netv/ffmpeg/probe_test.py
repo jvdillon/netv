@@ -1,6 +1,7 @@
 """Tests for media probing and the probe caches."""
 
 from dataclasses import fields, replace
+from fractions import Fraction
 from pathlib import Path
 
 import json
@@ -1658,6 +1659,35 @@ def test_a_cached_probe_keeps_every_fact():
     assert all(getattr(media, f.name) != getattr(blank, f.name) for f in fields(MediaInfo))
     subs = [SubtitleStream(index=3, lang="eng", name="English")]
     assert probe.probe_from_cache(probe.probe_to_cache(5.0, media, subs)) == (5.0, media, subs)
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "display_aspect", "pixel"),
+    [
+        (1920, 1080, 16 / 9, Fraction(1)),
+        # PAL shown 4:3 and 16:9: its pixels are not square.
+        (720, 576, 4 / 3, Fraction(16, 15)),
+        (720, 576, 16 / 9, Fraction(64, 45)),
+        # Unprobed shape or size: unknown, not assumed square.
+        (1920, 1080, 0.0, None),
+        (0, 0, 16 / 9, None),
+    ],
+)
+def test_a_frame_s_pixels_have_the_shape_its_display_aspect_implies(
+    width: int,
+    height: int,
+    display_aspect: float,
+    pixel: Fraction | None,
+):
+    media = MediaInfo(
+        video_codec="h264",
+        audio_codec="",
+        pix_fmt="",
+        width=width,
+        height=height,
+        display_aspect=display_aspect,
+    )
+    assert media.pixel_aspect == pixel
 
 
 if __name__ == "__main__":

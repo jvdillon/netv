@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from typing import Final, NotRequired, TypedDict
 from urllib import parse
 from urllib.parse import urljoin
@@ -83,6 +84,13 @@ class MediaInfo:
         if self.display_aspect:
             return self.display_aspect
         return self.width / self.height if self.height else 0.0
+
+    @property
+    def pixel_aspect(self) -> Fraction | None:
+        """Width over height of one pixel as shown; None when the probe did not say."""
+        if not (self.width and self.height and self.display_aspect):
+            return None
+        return Fraction(self.display_aspect * self.height / self.width).limit_denominator(1000)
 
     @property
     def crop(self) -> CropBox | None:

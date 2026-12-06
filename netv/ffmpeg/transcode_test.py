@@ -8,6 +8,7 @@ from urllib import parse
 
 import asyncio
 import functools
+import inspect
 import ipaddress
 import itertools
 import json
@@ -2711,7 +2712,12 @@ async def test_failed_fast_start_reports_the_worker_exit_and_the_upstream(
         500,
         "Fast-start stream failed to become ready",
     )
-    assert f"(exit=1, upstream={upstream})" in caplog.text
+    [failure] = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert re.fullmatch(
+        r"Fast-start session [0-9a-f-]{36} failed waiting for low\.m3u8 after 0\.00s "
+        + re.escape(f"(exit=1, upstream={upstream})"),
+        failure,
+    )
     assert not env.sessions
     assert not list(env.root.iterdir())
 
@@ -3802,14 +3808,65 @@ def test_feedback_requires_owner_and_live_session(env: _Env, tmp_path: pathlib.P
     health = PlaybackHealth(buffer_seconds=0, waiting=True)
     env.sessions["vod"] = _live(tmp_path)
     env.sessions["vod"].update(username="viewer", is_vod=True, vod_plan=_PLAN)
-    for session_id, username, status in [
-        ("missing", "viewer", 404),
-        ("vod", "other", 404),
-        ("vod", "viewer", 400),
+    live_only = "Playback feedback is only supported for live streams"
+    for session_id, username, status, detail in [
+        ("missing", "viewer", 404, "Session not found"),
+        ("vod", "other", 404, "Session not found"),
+        ("vod", "viewer", 400, live_only),
     ]:
         with pytest.raises(HTTPException) as error:
             transcode.report_playback_health(session_id, username, health)
-        assert error.value.status_code == status
+        assert (error.value.status_code, error.value.detail) == (status, detail)
+
+
+def test_feedback_on_a_session_not_yet_measured(env: _Env, tmp_path: pathlib.Path):
+    """No saver, captions, generation, or requirement recorded yet: none is assumed."""
+    session = _fast_session(tmp_path)
+    session["username"] = "u"
+    session.pop("playlist_generation")
+    env.sessions["live"] = session
+    health = PlaybackHealth(buffer_seconds=10, waiting=False)
+    assert transcode.report_playback_health("live", "u", health) == {
+        "bandwidth_saver": False,
+        "playlist": "/transcode/live/low.m3u8",
+    }
+    assert session.get("recovery_bitrate") == 0
+
+
+def test_a_recovered_session_keeps_the_requirement_it_measured(
+    env: _Env,
+    tmp_path: pathlib.Path,
+):
+    """Its full-quality encoder's output, smaller than before, does not lower it."""
+    encoder = FakeProcess(exit_code=None)
+    session = _fast_health_session(tmp_path, bandwidth_saver=False, recovery_bitrate=9e6)
+    session.update(process=encoder, closed_captions=False)
+    env.sessions["f"] = session
+    _low_playlist(tmp_path, 1250)
+    transcode.report_playback_health("f", "u", PlaybackHealth(buffer_seconds=10, waiting=False))
+    assert session.get("recovery_bitrate") == 9e6
+    # Its policy still in saver, its encoder at full quality: measured from zero.
+    session.pop("recovery_bitrate")
+    session["playback_policy"] = PlaybackPolicy(bandwidth_saver=True)
+    (tmp_path / "low.m3u8").unlink()
+    transcode.report_playback_health("f", "u", PlaybackHealth(buffer_seconds=10, waiting=False))
+    assert session.get("recovery_bitrate") == 0
+
+
+def test_a_saver_session_without_a_requirement_never_recovers(
+    env: _Env,
+    tmp_path: pathlib.Path,
+):
+    """Nothing says what full quality needs, so no buffer proves it is sustainable."""
+    session = _fast_health_session(tmp_path, bandwidth_saver=True)
+    session.pop("recovery_bitrate")
+    env.sessions["f"] = session
+    good = PlaybackHealth(buffer_seconds=12, waiting=False, observed_bitrate=100_000)
+    savers: list[bool] = []
+    for now in range(0, 62, 2):
+        env.clock.now = _NOW + now
+        savers.append(transcode.report_playback_health("f", "u", good)["bandwidth_saver"])
+    assert all(savers)
 
 
 def test_feedback_remembers_the_full_quality_requirement(env: _Env, tmp_path: pathlib.Path):
@@ -3955,17 +4012,51 @@ async def test_start_fast_live_runs_one_worker_fed_by_the_relay(
     resolution: cache.MaxResolution,
     bitrate: str,
     height: str,
+    caplog: pytest.LogCaptureFixture,
 ):
-    result = await transcode._start_fast_live(
-        "http://live",
-        "alice",
-        "src",
-        True,
-        bandwidth_saver=bandwidth_saver,
-    )
+    # What the session holds as its first worker launches, before anything is probed.
+    at_launch: dict[str, object] = {}
+
+    def launched(command: list[str]) -> None:
+        [opening] = env.sessions.values()
+        at_launch.update(opening)
+        _ffmpeg_output(command)
+
+    env.launcher.on_launch = launched
+    with caplog.at_level(logging.INFO, logger="netv.ffmpeg.transcode"):
+        result = await transcode._start_fast_live(
+            "http://live",
+            "alice",
+            "src",
+            True,
+            bandwidth_saver=bandwidth_saver,
+        )
     sid = result["session_id"]
     session = env.sessions[sid]
     assert transcode._is_fast_live(session)
+    assert pathlib.Path(session["dir"]).name.startswith(f"netv_transcode_{sid}_")
+    assert {key: at_launch[key] for key in _OPENING} == {
+        "last_access": _NOW,
+        "is_vod": False,
+        "playback_buffer_seconds": 12.0,
+        "closed_captions": False,
+        "audio_passthrough": False,
+        "subtitles": [],
+        "duration": 0,
+        "seek_offset": 0,
+    }
+    assert session["playback_policy"].bandwidth_saver is bandwidth_saver
+    assert session["plan"].bandwidth_saver is bandwidth_saver
+    assert session["plan"].audio_passthrough is False
+    watchdog = session.get("watchdog_task")
+    assert isinstance(watchdog, FakeTask)
+    assert isinstance(watchdog.coroutine, CoroutineType)
+    assert inspect.getcoroutinelocals(watchdog.coroutine)["session_id"] == sid
+    # No detector runs here, so the start waits out its cap for a verdict.
+    assert caplog.messages[1:] == [
+        f"Fast-start session {sid}: first byte after 0.00s, worker launched after 0.00s",
+        f"Fast-start session {sid} ready at {resolution} after 2.05s with 12.0s playback buffer",
+    ]
     (launch,) = env.launcher.launches
     worker = launch.command
     assert launch.options["stdin"] == asyncio.subprocess.PIPE
@@ -4008,6 +4099,19 @@ async def test_start_fast_live_runs_one_worker_fed_by_the_relay(
     assert len(upstreams.opened) == 1
 
 
+# A fast-start session's opening record: what readers find before its worker reports.
+_OPENING = (
+    "last_access",
+    "is_vod",
+    "playback_buffer_seconds",
+    "closed_captions",
+    "audio_passthrough",
+    "subtitles",
+    "duration",
+    "seek_offset",
+)
+
+
 def _panel() -> str:
     """Configure an Xtream panel and an M3U list; return the panel's player_api URL."""
     cache.save_server_settings(
@@ -4044,6 +4148,36 @@ def test_xtream_live_reads_mpegts_where_the_panel_allows_it(env: _Env):
     assert transcode._relay_url(hls, "gone") == hls
     assert transcode._relay_url("https://panel/live/u/p/7.ts", "x").endswith("/7.ts")
     assert env.web.urls == [api]
+
+
+@pytest.mark.asyncio
+async def test_a_panel_s_live_session_reads_its_mpegts_stream(
+    env: _Env,
+    fast_env: BackgroundTasks,
+    upstreams: FakeUpstreams,
+):
+    del fast_env
+    api = _panel()
+    env.web.routes[api] = lambda: FakeResponse(
+        json.dumps({"user_info": {"allowed_output_formats": ["ts"]}}).encode(),
+    )
+
+    def tuned() -> FakeUpstream:
+        upstream = upstreams()
+        upstream.feed(ts_source())
+        return upstream
+
+    env.web.routes["https://panel/live/u/p/7.ts"] = tuned
+    result = await transcode._start_fast_live(
+        "https://panel/live/u/p/7.m3u8",
+        "alice",
+        "x",
+        False,
+    )
+    session = env.sessions[result["session_id"]]
+    assert transcode._is_fast_live(session)
+    assert session["plan"].source_url == "https://panel/live/u/p/7.ts"
+    await transcode.stop_session(result["session_id"])
 
 
 @pytest.mark.parametrize(
@@ -4094,11 +4228,21 @@ async def test_sources_that_deliver_in_bursts_start_with_a_reserve_that_bridges_
     # A pattern: one silence alone could be a stall.
     for pts in (11, 21, 31):
         env.clock.advance(10)
+        received = session["relay"].stats.bytes_received
         upstreams.opened[0].feed(video_packet(pts))
-        await session["relay"].wait_for_bytes(len(session["relay"].history()) + 1)
+        # The relay keeps 30 s of history, so it may drop as much as it gains.
+        await until(lambda before=received: session["relay"].stats.bytes_received > before)
     await transcode.stop_session(first["session_id"], force=True)
     # The next session on this source waits for output covering the gap.
-    task = asyncio.create_task(transcode._start_fast_live("http://live", "bob", "src", False))
+    task = asyncio.create_task(
+        transcode._start_fast_live(
+            "http://live",
+            "bob",
+            "src",
+            False,
+            watchdog_stale_floor_sec=0.0,
+        ),
+    )
     await until(lambda: len(env.launcher.launches) == 2)
     directory = pathlib.Path(env.launcher.launches[1].command[-1]).parent
     for _ in range(20):
@@ -4107,7 +4251,9 @@ async def test_sources_that_deliver_in_bursts_start_with_a_reserve_that_bridges_
     _media_playlist(directory / "low.m3u8", ["low_1.ts", "low_2.ts", "low_3.ts"], duration=4.0)
     second = await task
     assert second.get("playback_buffer_seconds") == 20.0
-    assert env.sessions[second["session_id"]].get("watchdog_stale_after") == 45.0
+    # Without a floor, the watchdog allows the reserve and two seconds more.
+    reserve, _ = fast_start.live_buffer_durations([10.0, 4.0, 4.0, 4.0])
+    assert env.sessions[second["session_id"]].get("watchdog_stale_after") == reserve + 2
     await transcode.stop_session(second["session_id"], force=True)
 
 
@@ -4349,6 +4495,32 @@ async def test_a_prestart_answered_without_a_viewer_releases_nothing(
     assert env.sessions == {"s": session}
     assert session["viewers"] == {"page": _NOW}
     assert len(tasks.tasks) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_prestart_stopped_while_starting_ends_quietly(
+    tasks: BackgroundTasks,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """A zap away stops its session; the start then finds it gone, which is no error."""
+
+    async def stopped(*args: object, **kwargs: object) -> transcode.TranscodeResponse:
+        del args, kwargs
+        raise KeyError("s")
+
+    monkeypatch.setattr(transcode, "start_transcode", stopped)
+    transcode.prestart_live(
+        "http://live",
+        username="alice",
+        source_id="src",
+        deinterlace_fallback=False,
+        user_max_streams=0,
+        source_max_streams=0,
+    )
+    with caplog.at_level(logging.INFO, logger="netv.ffmpeg.transcode"):
+        await tasks.tasks[0].run()
+    assert caplog.messages == ["Live prestart ended before it started"]
 
 
 @pytest.mark.asyncio
@@ -6144,10 +6316,14 @@ async def test_a_bar_detector_s_exit_is_logged(
     """
     session = _fast_health_session(tmp_path, bandwidth_saver=False)
     session["crop_tracker"] = tracker = CropTracker(width=1920, height=1080)
+    # Eleven lines of its own, one not UTF-8: the warning keeps the last ten, readably.
+    # Its filters' lines are detections, not its log, wherever they fall.
     said = [
-        b"[Parsed_showinfo_0 @ 0x1] n:0 sar:1/1 s:1920x1080\n",
+        *[f"line {i}\n".encode() for i in range(8)],
+        b"pipe:0: bad \xff byte\n",
         b"pipe:0: End of file\n",
         b"Conversion failed!\n",
+        b"[Parsed_showinfo_0 @ 0x1] n:0 sar:1/1 s:1920x1080\n",
     ]
     detector = _proc(FakeProcess(exit_code=0, stdout=said + _detector_output(_FULL_PIXELS)))
     session["detector"] = detector
@@ -6159,8 +6335,12 @@ async def test_a_bar_detector_s_exit_is_logged(
         await transcode._follow_detections("live", session, replaced, tracker)
         for task in _tasks(tasks, "_report_detector_exit"):
             await task.run()
+    kept = [f"line {i}" for i in range(1, 8)]
     assert caplog.messages == [
-        "Bar detector exited for live (code 0): pipe:0: End of file | Conversion failed!",
+        "Bar detector exited for live (code 0): "
+        + " | ".join(
+            [*kept, "pipe:0: bad \ufffd byte", "pipe:0: End of file", "Conversion failed!"],
+        ),
     ]
 
 
@@ -7314,6 +7494,10 @@ async def test_a_cut_channel_re_encodes_whenever_its_picture_changes(
     await _detect(session, *[_SCOPE_PIXELS] * 2, start=3)
     assert len(_tasks(tasks, "_recut")) == 1
     session["splice_point"] = 0
+    # A viewer holds this much uncut picture, which it plays before the cut.
+    session["username"] = "u"
+    health = PlaybackHealth(buffer_seconds=12.5, waiting=False, observed_bitrate=0)
+    transcode.report_playback_health("live", "u", health)
     await _detect(session, *[_FULL_PIXELS] * 2, start=5)
     with caplog.at_level(logging.INFO, logger="netv.ffmpeg.transcode"):
         await _tasks(tasks, "_recut")[-1].run()
@@ -7323,7 +7507,10 @@ async def test_a_cut_channel_re_encodes_whenever_its_picture_changes(
     assert "splice_point" not in session
     assert session.get("retired") == ["low", "low1"]
     assert session.get("playlist_generation") == 2
-    assert "Fast-start session live cut its picture to the whole frame" in caplog.messages
+    assert (
+        "Fast-start session live cut its picture to the whole frame;"
+        " a viewer last had 12.5s buffered before it" in caplog.messages
+    )
 
 
 @pytest.mark.asyncio
@@ -7388,6 +7575,123 @@ def test_a_new_worker_takes_a_name_no_worker_of_the_session_wrote_or_holds(tmp_p
     assert transcode._new_output(session, "up") == "up"
 
 
+# A verdict cap no test's loop passes reach: what releases a start is then the verdict.
+_LONG_CAP = 60.0
+
+
+# With ``monkeypatch``, the start waits up to ``_LONG_CAP`` for a verdict.
+async def _starting(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch | None = None,
+) -> tuple[asyncio.Task[transcode.TranscodeResponse], str]:
+    """A live start under way whose first worker published; and its session's id."""
+    if monkeypatch is not None:
+        servable = functools.partial(transcode._wait_until_servable, verdict_wait_sec=_LONG_CAP)
+        monkeypatch.setattr(transcode, "_wait_until_servable", servable)
+    start = asyncio.create_task(transcode._start_fast_live("http://live", "alice", "src", True))
+    await until(lambda: any("subscription" in session for session in env.sessions.values()))
+    [session_id] = env.sessions
+    return start, session_id
+
+
+# The first alone is no verdict: one changes once two detections agree.
+async def _verdict(
+    env: _Env,
+    session_id: str,
+    pixels: tuple[int, int, int, int],
+) -> transcode.FastLiveSession:
+    """The detector's first keyframes, ``pixels`` of a 1920x1080 frame, reach the session."""
+    session = env.sessions[session_id]
+    assert transcode._is_fast_live(session)
+    tracker = CropTracker(width=1920, height=1080)
+    session["crop_tracker"] = tracker
+    first = FakeProcess(exit_code=None, stdout=_detector_output(pixels))
+    await transcode._follow_detections(session_id, session, _proc(first), tracker)
+    judged = session.get("judged")
+    assert judged is not None
+    assert not judged.is_set()
+    detector = FakeProcess(exit_code=None, stdout=_detector_output(pixels, start=1))
+    await transcode._follow_detections(session_id, session, _proc(detector), tracker)
+    return session
+
+
+@pytest.mark.asyncio
+async def test_a_cut_channel_starts_once_its_detector_judged_the_first_keyframe(
+    env: _Env,
+    fast_env: BackgroundTasks,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Bars judged even a moment after the first worker is ready are never served."""
+    start, session_id = await _starting(env, monkeypatch)
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not start.done()
+    session = await _verdict(env, session_id, _SCOPE_PIXELS)
+    # The cut is under way; the start still waits for it.
+    [recut] = _tasks(fast_env, "_recut")
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not start.done()
+    await recut.run()
+    result = await start
+    # Released by the verdict and the cut, not by the cap.
+    assert env.clock.now - _NOW < _LONG_CAP
+    assert result["session_id"] == session_id
+    assert session.get("output") == "low1"
+    assert "crop=1920:800:0:140," in _option(env.launcher.commands[-1], "-vf")
+    assert (
+        transcode.live_playlist(session_id)
+        == (pathlib.Path(session["dir"]) / "low1.m3u8").read_text()
+    )
+    await transcode.stop_session(session_id, force=True)
+
+
+@pytest.mark.asyncio
+async def test_a_channel_judged_whole_starts_at_once_uncut(
+    env: _Env,
+    fast_env: BackgroundTasks,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    start, session_id = await _starting(env, monkeypatch)
+    session = await _verdict(env, session_id, _FULL_PIXELS)
+    result = await start
+    # Released by the verdict, not by the cap.
+    assert env.clock.now - _NOW < _LONG_CAP
+    assert result["session_id"] == session_id
+    assert _tasks(fast_env, "_recut") == []
+    assert session.get("output", "low") == "low"
+    assert len(env.launcher.launches) == 1
+    await transcode.stop_session(session_id, force=True)
+
+
+@pytest.mark.asyncio
+async def test_a_detector_slower_than_its_cap_does_not_hold_the_start(
+    env: _Env,
+    fast_env: BackgroundTasks,
+):
+    """One probing for a frame size sent late takes up to its ten-second give-up."""
+    del fast_env
+    start, session_id = await _starting(env)
+    waiting_since = env.clock.now
+    result = await start
+    assert result["session_id"] == session_id
+    assert 2.0 <= env.clock.now - waiting_since < 2.1
+    await transcode.stop_session(session_id, force=True)
+
+
+@pytest.mark.asyncio
+async def test_a_channel_showing_its_bars_starts_without_waiting_for_a_verdict(
+    env: _Env,
+    fast_env: BackgroundTasks,
+):
+    del fast_env
+    cache.save_server_settings({**cache.load_server_settings(), "bars_live": "show"})
+    began = env.clock.now
+    result = await transcode._start_fast_live("http://live", "alice", "src", True)
+    assert env.clock.now - began < 0.05
+    await transcode.stop_session(result["session_id"], force=True)
+
+
 @pytest.mark.asyncio
 async def test_a_start_is_served_by_the_worker_that_replaced_the_first(
     env: _Env,
@@ -7398,7 +7702,7 @@ async def test_a_start_is_served_by_the_worker_that_replaced_the_first(
     session = _fast_session(tmp_path, first)
     env.sessions["live"] = session
 
-    async def servable() -> bool:
+    async def servable() -> transcode.ManagedProcess | None:
         return await transcode._wait_until_servable(
             "live",
             session,
@@ -7418,7 +7722,7 @@ async def test_a_start_is_served_by_the_worker_that_replaced_the_first(
         await asyncio.sleep(0)
     assert not waiting.done()
     _media_playlist(tmp_path / "low1.m3u8", ["low1_0.ts", "low1_1.ts", "low1_2.ts"], duration=2.0)
-    assert await waiting
+    assert await waiting is None
     # A ready worker waits while a cut of it is under way.
     held, _ = session["live_recovery"].hold("pipeline")
     session["live_recovery"] = held
@@ -7427,14 +7731,47 @@ async def test_a_start_is_served_by_the_worker_that_replaced_the_first(
     await until(lambda: len(env.clock.sleeps) > 2)
     assert not waiting.done()
     session["live_recovery"] = held.finish_restart("pipeline")
-    assert await waiting
+    assert await waiting is None
     assert set(env.clock.sleeps) == {0.05}
-    # A first worker that exits unreplaced fails the start.
-    session["process"] = FakeProcess(exited=True)
-    assert not await servable()
+    # A worker that exits unreplaced fails the start, and is the one reported.
+    exited = FakeProcess(exited=True)
+    session["process"] = exited
+    assert await servable() is exited
     session["process"] = None
     with pytest.raises(ValueError, match=r"^Expected process is not None\.$"):
         await servable()
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_is_awaited_from_the_worker_s_readiness_until_the_cap(
+    env: _Env,
+    tmp_path: pathlib.Path,
+):
+    session = _fast_session(tmp_path, FakeProcess(exit_code=None))
+    env.sessions["live"] = session
+    session["judged"] = judged = asyncio.Event()
+    _media_playlist(tmp_path / "low.m3u8", ["low_0.ts", "low_1.ts"], duration=2.0)
+
+    async def servable() -> transcode.ManagedProcess | None:
+        return await transcode._wait_until_servable(
+            "live",
+            session,
+            minimum_segments=2,
+            minimum_seconds=0.0,
+            is_disconnected=None,
+            verdict_wait_sec=2.0,
+            poll_interval_sec=0.5,
+        )
+
+    # Polls land exactly on the cap, which ends the wait.
+    began = env.clock.now
+    assert await servable() is None
+    assert env.clock.now - began == 2.0
+    # A verdict already given waits for nothing.
+    judged.set()
+    began = env.clock.now
+    assert await servable() is None
+    assert env.clock.now == began
 
 
 def test_a_stopped_worker_s_segments_go_once_no_longer_served(
@@ -8101,6 +8438,39 @@ async def test_a_live_channel_that_changes_frame_size_is_measured_in_its_new_fra
     assert replaced.size == (704, 480)
     assert replaced.picture == CropBox()
     assert _tasks(tasks, "_recut") == []
+
+
+@pytest.mark.asyncio
+async def test_a_channel_s_new_frames_are_read_at_the_shape_they_are_shown(
+    env: _Env,
+    tasks: BackgroundTasks,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    """PAL frames shown 4:3: a dark lower picture's bars are their 16:9 letterbox.
+
+    The log names each new frame size once, and each picture change once.
+    """
+    del tasks
+    session = await _cut_session(env, tmp_path)
+    tracker = session.get("crop_tracker")
+    assert tracker is not None
+    lines: list[bytes] = []
+    for pts in (0, 1, 2):
+        lines.append(f"[Parsed_showinfo_0 @ 0x1] n:{pts} sar:16/15 s:720x576 iskey:1\n".encode())
+        lines += _detector_output((0, 72, 720, 384), start=pts)
+    detector = FakeProcess(exit_code=None, stdout=lines)
+    with caplog.at_level(logging.INFO, logger="netv.ffmpeg.transcode"):
+        await transcode._follow_detections("live", session, _proc(detector), tracker)
+    pal = session.get("crop_tracker")
+    assert pal is not None
+    letterbox = CropBox(top=0.125, height=0.75)
+    assert pal.picture == letterbox
+    seen = Detection(x=0, y=72, w=720, h=384, pts=1.0, width=720, height=576, aspect=4 / 3)
+    assert caplog.messages == [
+        "Session live frames changed from 1920x1080 to 720x576",
+        f"Session live detected {seen} at 1.0s: picture {letterbox}",
+    ]
 
 
 @pytest.mark.asyncio

@@ -337,6 +337,11 @@ class FastLiveSession(TranscodeSession):
     # Until a client is served: the first worker's keyframe replay and the relay's byte
     # count when it was taken, from which a cut worker replaces it whole.
     opening: NotRequired[tuple[bytes, int]]
+    # A cut channel's: set once its detector judged a keyframe and any cut is held.
+    judged: NotRequired[asyncio.Event]
+    # Seconds of fetched picture ahead of a viewer's playhead, as it last reported:
+    # what it plays before a cut published now.
+    viewer_buffer: NotRequired[float]
     # A recording's connection dropped before its end, as logged once.
     recording_cut_short: NotRequired[bool]
 
@@ -1294,6 +1299,7 @@ def report_playback_health(
         if not _is_fast_live(session):
             raise fastapi.HTTPException(400, "Playback feedback is only supported for live streams")
         session["last_access"] = time.time()
+        session["viewer_buffer"] = health.buffer_seconds
         now = time.monotonic()
         policy = session["playback_policy"]
         bandwidth_saver = session.get("bandwidth_saver", False)
@@ -1321,7 +1327,7 @@ def report_playback_health(
         if saver == bandwidth_saver:
             generation = session.get("playlist_generation", 0)
             result["playlist"] = _fast_playlist_url(session_id, "low.m3u8", generation)
-            if session.get("closed_captions", False):
+            if session.get("closed_captions") is True:
                 result["caption_playlist"] = _fast_playlist_url(
                     session_id,
                     "low-captions.m3u8",
@@ -2074,9 +2080,12 @@ async def _wait_for_fresh_fast_playlist(
     return False
 
 
-# Players start at a fresh playlist's head, so a cut spliced after the first worker's
-# output would play its seconds of bars; a cut under way before any client is served
-# replaces that worker whole (``_switch_worker``), and the session waits for it.
+# Players start at a fresh playlist's head, and the provider's opening burst fills it
+# with many seconds, so a cut spliced after the first worker's output would play them
+# all with bars. A cut channel waits for its detector's first keyframe; a cut under way
+# before any client is served replaces that worker whole (``_switch_worker``). A
+# detector past ``verdict_wait_sec`` is probing for a frame size sent late, which takes
+# up to its ten-second give-up; the start goes ahead and a later cut is spliced.
 async def _wait_until_servable(
     session_id: str,
     session: FastLiveSession,
@@ -2084,10 +2093,13 @@ async def _wait_until_servable(
     minimum_segments: int,
     minimum_seconds: float,
     is_disconnected: Callable[[], Awaitable[bool]] | None,
+    verdict_wait_sec: float = 2.0,
     poll_interval_sec: float = 0.05,
     sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
-) -> bool:
-    """Wait until the session's current worker is ready and no cut of it is under way."""
+) -> ManagedProcess | None:
+    """Wait until the current worker is ready, the bars judged, and no cut under way."""
+    judged = session.get("judged")
+    verdict_deadline: float | None = None
     while True:
         with _transcode_lock:
             _require_current(session_id, session)
@@ -2106,10 +2118,14 @@ async def _wait_until_servable(
         with _transcode_lock:
             replaced = session["process"] is not process
             if not (replaced or ready):
-                return False
+                return process
             if not replaced and "pipeline" not in session["live_recovery"].pending:
-                session.pop("opening", None)
-                return True
+                now = time.monotonic()
+                if verdict_deadline is None:
+                    verdict_deadline = now + verdict_wait_sec
+                if judged is None or judged.is_set() or now >= verdict_deadline:
+                    session.pop("opening", None)
+                    return None
         await sleep(poll_interval_sec)
 
 
@@ -2289,10 +2305,14 @@ async def _recut(session_id: str, session: FastLiveSession) -> None:
             session.get("audio_info"),
             rendition=session.get("rendition", "low"),
         ):
+            buffered = session.get("viewer_buffer")
             log.info(
-                "Fast-start session %s cut its picture to %s",
+                "Fast-start session %s cut its picture to %s%s",
                 session_id,
                 session.get("crop") or "the whole frame",
+                ""
+                if buffered is None
+                else f"; a viewer last had {buffered:.1f}s buffered before it",
             )
         else:
             log.warning(
@@ -2683,11 +2703,13 @@ async def _start_fast_live(
             "duration": 0,
             "seek_offset": 0,
         }
+        if plan.bars == "cut":
+            session["judged"] = asyncio.Event()
         with _transcode_lock:
             _transcode_sessions[session_id] = session
             _url_to_session[url] = session_id
         await session["relay"].start()
-        process = await _launch_worker(
+        await _launch_worker(
             session_id,
             session,
             fresh_relay=True,
@@ -2703,19 +2725,20 @@ async def _start_fast_live(
             first_byte_at - started,
             time.time() - started,
         )
-        if not await _wait_until_servable(
+        failed = await _wait_until_servable(
             session_id,
             session,
             minimum_segments=min_segments,
             minimum_seconds=burst_gap,
             is_disconnected=is_disconnected,
-        ):
+        )
+        if failed is not None:
             log.error(
                 "Fast-start session %s failed waiting for %s after %.2fs (exit=%s, upstream=%s)",
                 session_id,
                 playlist_file(session),
                 time.time() - started,
-                (session["process"] or process).returncode,
+                failed.returncode,
                 session["relay"].error or "open",
             )
             raise fastapi.HTTPException(500, "Fast-start stream failed to become ready")
@@ -2742,7 +2765,8 @@ async def _start_fast_live(
             _spawn_background_task(_upgrade_to_upscale(session_id, session, source))
         return _adaptive_session_response(session_id)
     except BaseException:
-        await stop_session(session_id, force=True)
+        # Stopping a fast-start session always forces: it has no cached slot to keep.
+        await stop_session(session_id)
         await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
         raise
 
@@ -3035,6 +3059,9 @@ async def _follow_detections(
         if _is_fast_live(session):
             if _recut_due(session_id, session):
                 _spawn_background_task(_recut(session_id, session))
+            judged = session.get("judged")
+            if judged is not None and (tracker.settled or not tracker.picture.is_full):
+                judged.set()
         elif _vod_recut_due(session_id, session, tracker):
             _spawn_background_task(_recut_vod(session_id, session))
     _spawn_background_task(_report_detector_exit(session_id, session, process, recent))
@@ -3375,6 +3402,9 @@ async def _prestart(
         )
     except fastapi.HTTPException as error:
         log.info("Live prestart did not start: %s", error.detail)
+        return
+    except KeyError:
+        log.info("Live prestart ended before it started")
         return
     # Not a viewer itself: a page that never asks for the stream lets it stop.
     if "viewer_id" in response:

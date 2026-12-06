@@ -69,6 +69,7 @@ mock_deps = main_test.mock_deps
 auth_client = main_test.auth_client
 clean_handoff = main_test.clean_handoff
 transcode_dir = main_test.transcode_dir
+held_main_threads = main_test.held_main_threads
 
 
 @pytest.fixture(autouse=True)

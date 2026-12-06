@@ -36,6 +36,7 @@ from netv import (
     imdb,
     m3u as m3u_module,
     main,
+    main_test,
     proxy,
     testing,
     util,
@@ -46,6 +47,9 @@ from netv.ffmpeg import commands, probe, transcode
 from netv.ffmpeg.transcode import TranscodeSession
 from netv.xtream import ProviderRecord
 
+
+# Fixtures resolve by module attribute, so the shared one is bound here.
+held_main_threads = main_test.held_main_threads
 
 _XTREAM: SourceConfig = {
     "id": "s1",

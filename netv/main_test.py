@@ -91,6 +91,18 @@ def auth_client(mock_deps: None, guide_db: None) -> TestClient:
     return client
 
 
+@pytest.fixture(autouse=True)
+def held_main_threads(monkeypatch: pytest.MonkeyPatch) -> testing.ThreadRecorder:
+    """Hold every thread ``main`` starts; a test runs them with ``run_all``.
+
+    A real loader outlives its test and queries the guide database a later
+    teardown closes; sqlite crashes on a connection closed mid-query.
+    """
+    recorder = testing.ThreadRecorder(run_inline=False)
+    testing.install_threads(monkeypatch, recorder, main)
+    return recorder
+
+
 @pytest.fixture
 def threads(monkeypatch: pytest.MonkeyPatch) -> testing.ThreadRecorder:
     """Hold main's background loaders instead of running them."""
