@@ -70,6 +70,10 @@
       <span class="text-xs text-gray-500 flex-shrink-0">{{ total_count | default(channel_count) }} channels</span>
     </div>
     <div class="flex gap-1">
+            <a href="{{ guide_href(offset - 24, cats_param or none) }}"
+         class="px-2 py-1 text-xs bg-gray-600 hover:bg-gray-500 rounded focusable" tabindex="0">
+        &laquo; -24 h
+      </a>
       <a href="{{ guide_href(offset - 3, cats_param or none) }}"
          class="px-2 py-1 text-xs bg-gray-600 hover:bg-gray-500 rounded focusable" tabindex="0">
         &larr; Earlier
@@ -81,6 +85,10 @@
       <a href="{{ guide_href(offset + 3, cats_param or none) }}"
          class="px-2 py-1 text-xs bg-gray-600 hover:bg-gray-500 rounded focusable" tabindex="0">
         Later &rarr;
+      </a>
+      <a href="{{ guide_href(offset + 24, cats_param or none) }}"
+         class="px-2 py-1 text-xs bg-gray-600 hover:bg-gray-500 rounded focusable" tabindex="0">
+        +24 h &raquo;
       </a>
     </div>
   </div>
